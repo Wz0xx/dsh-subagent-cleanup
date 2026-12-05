@@ -1,0 +1,7 @@
+- insert:
+    - id: subagent-cleanup
+      name: dsh-subagent-cleanup
+      config:
+        pruneCatalogGhosts: true
+        includeRetired: false
+        allowLocalRoute: true

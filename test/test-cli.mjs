@@ -1,0 +1,206 @@
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import zlib from 'node:zlib'
+import { apply, countCatalogEntries, listCatalogEntries } from '../index.js'
+import { movePath } from '../cli/subagent-clean.mjs'
+
+const execFileAsync = promisify(execFile)
+
+const PARENT_ID = 'session-11111111-1111-4111-8111-111111111111'
+const CHILD_1 = '22222222-2222-4222-8222-222222222222'
+const CHILD_2 = '33333333-3333-4333-8333-333333333333'
+const GRAND_1 = '44444444-4444-4444-8444-444444444444'
+const GHOST_1 = '55555555-5555-4555-8555-555555555555'
+
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cli-e2e-'))
+const cliDir = path.resolve(new URL('../cli', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
+
+function writeZstdHeader(file, headerObj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const compressed = zlib.zstdCompressSync(Buffer.from(JSON.stringify(headerObj) + '\n', 'utf8'))
+  fs.writeFileSync(file, compressed)
+}
+
+try {
+  // Build realistic DSH_HOME tree
+  const projDir = path.join(tmpHome, 'sessions', '--proj--')
+  const child1Dir = path.join(projDir, CHILD_1)
+  const child2Dir = path.join(projDir, CHILD_2)
+  const grand1Dir = path.join(projDir, GRAND_1)
+  const parentDir = path.join(projDir, PARENT_ID)
+
+  fs.mkdirSync(parentDir, { recursive: true })
+  fs.writeFileSync(path.join(parentDir, 'keep.txt'), 'parent-session-must-never-move', 'utf8')
+  writeZstdHeader(path.join(child1Dir, 'session.v4.jsonl.zstd'), { id: CHILD_1, createdAt: 1_000, parentSession: PARENT_ID })
+  writeZstdHeader(path.join(child2Dir, 'session.v4.jsonl.zstd'), { id: CHILD_2, createdAt: 2_000, parentSession: PARENT_ID })
+  writeZstdHeader(path.join(grand1Dir, 'session.v4.jsonl.zstd'), { id: GRAND_1, createdAt: 1_500, parentSession: CHILD_1 })
+
+  const projCacheDir = path.join(tmpHome, 'storages', 'session_projcache', 'sessions')
+  fs.mkdirSync(projCacheDir, { recursive: true })
+
+  const parentDoc = {
+    record: {
+      identity: { formatVersion: 4, createdAt: 500, isSeeded: false, inheritedEventCount: 0 },
+      rows: {
+        subagentCatalog: {
+          ver: 6,
+          seq: 12345,
+          val: {
+            inheritedEventCount: 0,
+            head: {
+              values: [
+                { version: 0, childId: CHILD_1, childCreatedAt: 1_000, mode: 'continuable', label: 'old-one' },
+                { version: 0, childId: CHILD_2, childCreatedAt: 2_000, mode: 'continuable', label: 'keep-one' },
+                { version: 0, childId: GHOST_1, childCreatedAt: 1_100, mode: 'continuable', label: 'ghost-one' },
+              ],
+            },
+          },
+        },
+      },
+    },
+  }
+  const parentProjFile = path.join(projCacheDir, `${PARENT_ID}.json`)
+  const child1ProjFile = path.join(projCacheDir, `${CHILD_1}.json`)
+  fs.writeFileSync(parentProjFile, JSON.stringify(parentDoc, null, 2), 'utf8')
+  fs.writeFileSync(child1ProjFile, JSON.stringify({ record: { identity: { formatVersion: 4 }, rows: {} } }), 'utf8')
+
+  // Wire a real in-memory host + real HTTP server using index.js
+  const tables = new Map([
+    [PARENT_ID, parentDoc.record],
+    [CHILD_1, { identity: { formatVersion: 4 }, rows: {} }],
+  ])
+  const liveParent = { id: PARENT_ID }
+  const cells = new Map([[liveParent, { state: structuredClone(parentDoc.record.rows.subagentCatalog.val), observedSeq: 12345, views: [undefined, undefined] }]])
+  let routeHandler = null
+  const server = http.createServer((req, res) => routeHandler(req, res))
+  await new Promise(r => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  const origin = `http://127.0.0.1:${port}`
+
+  try {
+    const cacheFace = {
+      get table() {
+        return {
+          entries: () => tables.entries(),
+          get: id => tables.get(id),
+          put: async (id, val) => {
+            tables.set(id, val)
+            fs.writeFileSync(path.join(projCacheDir, `${id}.json`), JSON.stringify({ record: val }), 'utf8')
+          },
+          delete: async id => {
+            const had = tables.delete(id)
+            fs.rmSync(path.join(projCacheDir, `${id}.json`), { force: true })
+            return had
+          },
+        }
+      },
+      write: async session => {
+        const cell = cells.get(session)
+        const prev = tables.get(session.id)
+        const next = {
+          identity: prev.identity,
+          rows: { ...prev.rows, subagentCatalog: { ver: 6, seq: 12345, val: structuredClone(cell.state) } },
+        }
+        tables.set(session.id, next)
+        fs.writeFileSync(path.join(projCacheDir, `${session.id}.json`), JSON.stringify({ record: next }), 'utf8')
+      },
+    }
+
+    const ctx = {
+      logger: { info() {}, warn() {} },
+      get(name) {
+        if (name === 'sessionProjectionCache') return cacheFace
+        if (name === 'sessionProjections') return { registrations: new Map([['subagentCatalog', { def: { key: 'subagentCatalog', stateVersion: 6 }, cells }]]), listeners: new Set() }
+        if (name === 'sessions') return { get: id => (id === PARENT_ID ? liveParent : undefined) }
+        return undefined
+      },
+      tools: { register() {}, get() { return undefined } },
+      systemPrompt: { section() {} },
+      inject(_deps, cb) {
+        cb({
+          get: n => (n === 'webServer' ? {
+            getOrigin: () => origin,
+            register(route) { routeHandler = route.handler; return () => {} },
+          } : undefined),
+          effect() {},
+        })
+      },
+    }
+    apply(ctx, { home: tmpHome })
+    await new Promise(r => setTimeout(r, 40))
+
+    // 1. subagent-list.mjs
+    const { stdout: listOut } = await execFileAsync(process.execPath, [path.join(cliDir, 'subagent-list.mjs'), PARENT_ID, '--home', tmpHome, '--json'], { encoding: 'utf8' })
+    const listJson = JSON.parse(listOut)
+    assert.equal(listJson.source, 'plugin-live')
+    assert.equal(listJson.entries, 3)
+
+    // 2. dry-run --only CHILD_1 writes nothing
+    await execFileAsync(process.execPath, [path.join(cliDir, 'subagent-clean.mjs'), '--home', tmpHome, '--session', PARENT_ID, '--only', CHILD_1], { encoding: 'utf8' })
+    assert.equal(fs.existsSync(child1Dir), true)
+    assert.equal(fs.existsSync(grand1Dir), true)
+
+    // 3. --apply --only CHILD_1 moves CHILD_1 + GRAND_1 to trash, prunes cell + disk + child cache
+    const trashDir = path.join(tmpHome, 'tmp', 'my-trash')
+    await execFileAsync(process.execPath, [
+      path.join(cliDir, 'subagent-clean.mjs'),
+      '--home', tmpHome,
+      '--session', PARENT_ID,
+      '--only', CHILD_1,
+      '--trash', trashDir,
+      '--apply',
+    ], { encoding: 'utf8' })
+
+    assert.equal(fs.existsSync(child1Dir), false, 'child dir moved to trash')
+    assert.equal(fs.existsSync(grand1Dir), false, 'descendant dir moved to trash')
+    assert.equal(fs.existsSync(child2Dir), true, 'unrelated child stays')
+    assert.equal(fs.existsSync(parentDir), true, 'parent dir untouched')
+    assert.equal(tables.has(CHILD_1), false, 'child cache deleted from memory')
+    assert.equal(countCatalogEntries(cells.get(liveParent).state), 2)
+
+    const diskAfter = JSON.parse(fs.readFileSync(parentProjFile, 'utf8'))
+    assert.equal(diskAfter.record.rows.subagentCatalog.ver, 6)
+    assert.equal(diskAfter.record.rows.subagentCatalog.seq, 12345)
+    assert.equal(countCatalogEntries(diskAfter.record.rows.subagentCatalog.val), 2)
+
+    // 4. --restore brings everything back and merges union
+    await execFileAsync(process.execPath, [
+      path.join(cliDir, 'subagent-clean.mjs'),
+      '--home', tmpHome,
+      '--restore', trashDir,
+    ], { encoding: 'utf8' })
+
+    assert.equal(fs.existsSync(child1Dir), true, 'child dir restored')
+    assert.equal(fs.existsSync(grand1Dir), true, 'descendant dir restored')
+    assert.equal(tables.has(CHILD_1), true, 'child cache restored in memory')
+    assert.deepEqual(
+      listCatalogEntries(cells.get(liveParent).state).map(e => e.childId).sort(),
+      [CHILD_1, CHILD_2, GHOST_1].sort(),
+    )
+
+    // 5. movePath EPERM fallback (copy + verify + rm)
+    const srcMove = path.join(tmpHome, 'eperm-src')
+    const dstMove = path.join(tmpHome, 'eperm-dst')
+    fs.mkdirSync(srcMove, { recursive: true })
+    fs.writeFileSync(path.join(srcMove, 'a.txt'), 'hello-world', 'utf8')
+    const how = movePath(srcMove, dstMove, () => {
+      const err = new Error('Operation not permitted')
+      err.code = 'EPERM'
+      throw err
+    })
+    assert.equal(how, 'copy+rm')
+    assert.equal(fs.existsSync(srcMove), false)
+    assert.equal(fs.readFileSync(path.join(dstMove, 'a.txt'), 'utf8'), 'hello-world')
+  } finally {
+    server.close()
+  }
+} finally {
+  fs.rmSync(tmpHome, { recursive: true, force: true })
+}
+
+console.log('test-cli: ok (e2e list, dry-run, apply, descendant cleanup, restore, EPERM fallback)')
