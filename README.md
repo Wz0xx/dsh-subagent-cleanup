@@ -101,6 +101,11 @@ node test/test-cli.mjs
 node test/test-client.mjs
 ```
 
+## 致谢 / Contributors
+
+- **[@myh157862](https://github.com/myh157862)（0AB）**：提供最初的可复现方案包与核心根因定位（`subagentCatalog` 进程内投影 cell 同步、目录安全分离与 CLI 清理架构）。
+- **[@Wz0xx](https://github.com/Wz0xx)**：DSH NEXT 适配、设置页「子代理总览」与回收站一键恢复、持久化墓碑防重启回魂、定时轻量提醒及前端 `ProjectionValueStore` 实时刷新穿透。
+
 ## License
 
 [MIT](./LICENSE)

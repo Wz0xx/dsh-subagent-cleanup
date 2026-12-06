@@ -44,6 +44,20 @@
     "LICENSE"
   ],
   "license": "MIT",
+  "author": {
+    "name": "Wz0xx",
+    "url": "https://github.com/Wz0xx"
+  },
+  "contributors": [
+    {
+      "name": "Wz0xx",
+      "url": "https://github.com/Wz0xx"
+    },
+    {
+      "name": "0AB (myh157862)",
+      "url": "https://github.com/myh157862"
+    }
+  ],
   "scripts": {
     "test": "node test/test-cleanup.mjs && node test/test-purge.mjs && node test/test-cli.mjs && node test/test-client.mjs"
   },
