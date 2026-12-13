@@ -59,7 +59,7 @@
     }
   ],
   "scripts": {
-    "test": "node test/test-cleanup.mjs && node test/test-purge.mjs && node test/test-cli.mjs && node test/test-client.mjs"
+    "test": "node test/test-cleanup.mjs && node test/test-purge.mjs && node test/test-cli.mjs && node test/test-client.mjs && node test/test-trash.mjs"
   },
   "dsh": {
     "bundle": {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { apply, countCatalogEntries, listCatalogEntries } from '../index.js'
@@ -532,6 +533,110 @@ function callRoute(handler, body, headers = { 'x-subagent-cleanup': '1' }) {
     )
   } finally {
     await host1.cleanup()
+  }
+}
+
+// SC-02: a mixed request must not move even the valid child.
+{
+  const host = await makeHost({ [live.id]: rowOf([UUID_A]), [cold.id]: rowOf([UUID_B]) })
+  try {
+    const handler = host.routes.get('/subagent-cleanup/catalog')
+    const dir = path.join(host.tmpHome, 'sessions', 'project')
+    for (const id of [UUID_A, UUID_B]) await fs.mkdir(path.join(dir, id), { recursive: true })
+    const res = await callRoute(handler, { op: 'delete-to-trash', parent: live.id, ids: [UUID_A, UUID_B] })
+    assert.equal(res.body.ok, false)
+    assert.deepEqual(res.body.missing, [UUID_B])
+    assert.deepEqual((await fs.readdir(dir)).sort(), [UUID_A, UUID_B])
+    assert.equal(host.writes.length, 0)
+    assert.equal((await callRoute(handler, { op: 'list-trash' })).body.trash.length, 0)
+  } finally {
+    await host.cleanup()
+  }
+}
+
+// SC-03: a partial scan is never evidence of a ghost. ENOENT is normal.
+{
+  const host = await makeHost({ [live.id]: rowOf([UUID_A, UUID_B, UUID_C, UUID_D]) }, {
+    extraLiveSessions: [[UUID_A, { id: UUID_A }]],
+    liveAgents: [[UUID_B, { status: 'running' }], [UUID_C, { status: 'idle' }]],
+  })
+  const readdir = fs.readdir
+  try {
+    const handler = host.routes.get('/subagent-cleanup/catalog')
+    const sessions = path.join(host.tmpHome, 'sessions')
+    const project = path.join(sessions, 'p')
+    const retired = path.join(host.tmpHome, 'tmp', 'subagents-retired-test')
+    await fs.mkdir(project, { recursive: true })
+    await fs.mkdir(retired)
+    for (const [dir, code] of [[sessions, 'EACCES'], [project, 'EPERM'], [retired, 'EBUSY']]) {
+      fs.readdir = async (file, ...args) => {
+        if (file === dir) throw Object.assign(new Error('scan failed'), { code })
+        return readdir(file, ...args)
+      }
+      syncBuiltinESMExports()
+      const res = await callRoute(handler, { op: 'prune-ghosts' })
+      assert.equal(res.body.ok, false)
+      assert.match(res.body.error, new RegExp(code))
+      assert.equal(host.writes.length, 0)
+      assert.equal((await callRoute(handler, { op: 'status' })).body.tombstoneCount, 0)
+    }
+    fs.readdir = readdir
+    syncBuiltinESMExports()
+    await fs.rm(sessions, { recursive: true })
+    const res = await callRoute(handler, { op: 'prune-ghosts' })
+    assert.deepEqual(res.body.plannedIds, [UUID_D])
+    assert.deepEqual(listCatalogEntries(host.cells.get(live).state).map(e => e.childId), [UUID_A, UUID_B, UUID_C])
+  } finally {
+    fs.readdir = readdir
+    syncBuiltinESMExports()
+    await host.cleanup()
+  }
+}
+
+// SC-07: failed persistence must be observable, and the next save must still work.
+{
+  const host = await makeHost({ [live.id]: rowOf([UUID_A, UUID_B]) })
+  try {
+    const handler = host.routes.get('/subagent-cleanup/catalog')
+    const tomb = path.join(host.tmpHome, 'storages', 'subagent-cleanup-tombstones.json')
+    await fs.mkdir(tomb, { recursive: true })
+    const failed = await callRoute(handler, { op: 'prune', parent: live.id, ids: [UUID_A] })
+    assert.equal(failed.body.ok, false)
+    assert.match(failed.body.error, /墓碑/)
+    assert.equal((await callRoute(handler, { op: 'status' })).body.tombstoneCount, 0)
+    await fs.rmdir(tomb)
+    const retry = await callRoute(handler, { op: 'prune', parent: live.id, ids: [UUID_B] })
+    assert.equal(retry.body.ok, true)
+    assert.deepEqual(JSON.parse(await fs.readFile(tomb)).parents[live.id], [UUID_B])
+  } finally {
+    await host.cleanup()
+  }
+}
+
+// SC-10/11: failed restore keeps both tombstones. Retry restores only this batch.
+{
+  const host = await makeHost({ [live.id]: rowOf([UUID_A, UUID_B]) })
+  try {
+    const handler = host.routes.get('/subagent-cleanup/catalog')
+    const tomb = path.join(host.tmpHome, 'storages', 'subagent-cleanup-tombstones.json')
+    const del = id => callRoute(handler, { op: 'delete-to-trash', parent: live.id, ids: [id] })
+    const first = await del(UUID_A)
+    assert.equal((await del(UUID_B)).body.ok, true)
+    const restore = () => callRoute(handler, { op: 'restore-trash', trashName: path.basename(first.body.trashDir) })
+    const cell = host.cells.get(live)
+    host.cells.delete(live)
+    assert.equal((await restore()).body.ok, false)
+    assert.deepEqual(JSON.parse(await fs.readFile(tomb)).parents[live.id], [UUID_A, UUID_B])
+    cell.state = rowOf([UUID_C]).val
+    host.cells.set(live, cell)
+    assert.equal((await restore()).body.ok, true)
+    assert.deepEqual(listCatalogEntries(cell.state).map(e => e.childId), [UUID_C, UUID_A])
+    assert.deepEqual(JSON.parse(await fs.readFile(tomb)).parents[live.id], [UUID_B])
+    await del(UUID_A)
+    await restore()
+    assert.deepEqual(listCatalogEntries(cell.state).map(e => e.childId), [UUID_C])
+  } finally {
+    await host.cleanup()
   }
 }
 

@@ -18,7 +18,6 @@
 
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { readFileSync } from 'node:fs'
 import { readdir, mkdir, writeFile } from 'node:fs/promises'
 import * as trashOps from './lib/trash-ops.mjs'
 
@@ -218,9 +217,9 @@ function evictColdObservationCache(sessionQuery, parentId) {
 
 export function apply(ctx, rawConfig = {}) {
   const config = rawConfig && typeof rawConfig === 'object' ? rawConfig : {}
-  const home = typeof config.home === 'string' && config.home !== ''
+  const home = resolve(typeof config.home === 'string' && config.home !== ''
     ? config.home
-    : (process.env.DSH_HOME || join(homedir(), '.dsh'))
+    : (process.env.DSH_HOME || join(homedir(), '.dsh')))
   const toolList = typeof config.toolList === 'string' && config.toolList !== '' ? config.toolList : 'subagent_list'
   const toolSelf = typeof config.toolSelf === 'string' && config.toolSelf !== '' ? config.toolSelf : 'subagent_cleanup'
   const toolGlobal = typeof config.toolGlobal === 'string' && config.toolGlobal !== '' ? config.toolGlobal : 'subagent_cleanup_global'
@@ -230,7 +229,6 @@ export function apply(ctx, rawConfig = {}) {
   const catalogPrune = config.pruneCatalogGhosts !== false
   const includeRetiredByDefault = config.includeRetired === true
   const endpointFile = join(home, 'tmp', 'subagent-cleanup-endpoint.json')
-  const tombstoneFile = join(home, 'storages', 'subagent-cleanup-tombstones.json')
 
   const getCache = () => optionalService(ctx, 'sessionProjectionCache')
   const getProjections = () => optionalService(ctx, 'sessionProjections')
@@ -243,109 +241,60 @@ export function apply(ctx, rawConfig = {}) {
   // Persistent tombstone store: survives Host restarts & full log refolds
   // ---------------------------------------------------------------------------
 
-  const tombstones = new Map()
   const reconciledSessions = new WeakSet()
+  let tombstones
+  try {
+    tombstones = trashOps.readTombstones(home)
+  } catch (error) {
+    ctx.logger?.warn?.(`墓碑读取失败: ${error.message}`)
+  }
 
-  function loadTombstonesSync() {
-    tombstones.clear()
+  function updateTombstones(parentId, ids, remove = false) {
     try {
-      const raw = readFileSync(tombstoneFile, 'utf8')
-      const parsed = JSON.parse(raw)
-      const parents = parsed?.parents
-      if (parents && typeof parents === 'object') {
-        for (const [parentId, ids] of Object.entries(parents)) {
-          if (!Array.isArray(ids)) continue
-          const set = new Set(ids.filter(id => isSubagentDirName(id)))
-          if (set.size > 0) tombstones.set(parentId, set)
-        }
-      }
-    } catch { /* file does not exist yet or unreadable */ }
-  }
-
-  loadTombstonesSync()
-
-  let tombstoneSaveChain = Promise.resolve()
-  function saveTombstones() {
-    const parents = {}
-    for (const [parentId, set] of tombstones.entries()) {
-      if (set.size > 0) parents[parentId] = [...set]
+      tombstones ??= trashOps.readTombstones(home)
+      trashOps.updateTombstones(home, parentId, ids, remove, tombstones)
+    } catch (error) {
+      return { ok: false, error: `墓碑写入失败: ${error.message}` }
     }
-    const payload = JSON.stringify({
-      version: 1,
-      updatedAt: new Date().toISOString(),
-      parents,
-    }, null, 2)
-    tombstoneSaveChain = tombstoneSaveChain.then(async () => {
-      await mkdir(join(home, 'storages'), { recursive: true })
-      await writeFile(tombstoneFile, payload, 'utf8')
-    }).catch((error) => {
-      ctx.logger?.warn?.(`subagent-cleanup: saveTombstones failed: ${error instanceof Error ? error.message : String(error)}`)
-    })
-    return tombstoneSaveChain
-  }
-
-  async function addTombstones(parentId, ids) {
-    if (typeof parentId !== 'string' || parentId === '' || !Array.isArray(ids) || ids.length === 0) return false
-    let set = tombstones.get(parentId)
-    let changed = false
-    for (const id of ids) {
-      if (!isSubagentDirName(id) || id === parentId) continue
-      if (set === undefined) {
-        set = new Set()
-        tombstones.set(parentId, set)
-      }
-      if (!set.has(id)) {
-        set.add(id)
-        changed = true
-      }
-    }
-    if (changed) await saveTombstones()
-    return changed
-  }
-
-  async function removeTombstones(parentId, ids) {
-    if (typeof parentId !== 'string' || parentId === '' || !Array.isArray(ids) || ids.length === 0) return false
-    const set = tombstones.get(parentId)
-    if (set === undefined) return false
-    let changed = false
-    for (const id of ids) {
-      if (set.delete(id)) changed = true
-    }
-    if (set.size === 0) tombstones.delete(parentId)
-    if (changed) await saveTombstones()
-    return changed
   }
 
   function countTombstones() {
     let total = 0
-    for (const set of tombstones.values()) total += set.size
+    for (const set of tombstones?.values() ?? []) total += set.size
     return total
   }
 
   async function buildDiskIndex(homeDir) {
     const live = new Set()
     const retired = new Set()
-    try {
-      for (const entry of await readdir(join(homeDir, 'sessions'), { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue
-        try {
-          for (const id of await readdir(join(homeDir, 'sessions', entry.name))) {
-            if (isSubagentDirName(id)) live.add(id)
-          }
-        } catch { /* directory disappeared concurrently */ }
+    async function scan(dir, options) {
+      try {
+        return await readdir(dir, options)
+      } catch (error) {
+        if (error.code === 'ENOENT') return []
+        throw new Error(`扫描 ${dir} 失败 (${error.code}): ${error.message}`)
       }
-    } catch { /* no sessions root */ }
+    }
     try {
-      for (const entry of await readdir(join(homeDir, 'tmp'), { withFileTypes: true })) {
-        if (!entry.isDirectory() || !entry.name.startsWith('subagents-retired-')) continue
-        try {
-          for (const id of await readdir(join(homeDir, 'tmp', entry.name))) {
-            if (isSubagentDirName(id)) retired.add(id)
+      for (const [root, ids] of [['sessions', live], ['tmp', retired]]) {
+        const dir = join(homeDir, root)
+        for (const entry of await scan(dir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue
+          if (root === 'tmp' && !entry.name.startsWith('subagents-retired-')) continue
+          for (const id of await scan(join(dir, entry.name))) {
+            if (isSubagentDirName(id)) ids.add(id)
           }
-        } catch { /* directory disappeared concurrently */ }
+        }
       }
-    } catch { /* no tmp root */ }
-    return { live, retired }
+      return { ok: true, live, retired }
+    } catch (error) {
+      return { ok: false, error: error.message }
+    }
+  }
+
+  function isActive(childId) {
+    const rt = childRuntimeStatus(childId)
+    return rt.running || rt.agentLive || rt.sessionLive
   }
 
   function childRuntimeStatus(childId) {
@@ -408,10 +357,11 @@ export function apply(ctx, rawConfig = {}) {
     return null
   }
 
-  async function inspectParent(parentId, preindexedDirs = null) {
+  async function inspectParent(parentId, preindexedDirs = null, includeRow = false) {
     const read = readParentCatalogState(parentId)
     if (!read.ok) return read
     const disk = await buildDiskIndex(home)
+    if (!disk.ok) return disk
     const dirById = preindexedDirs ?? trashOps.indexSubagentDirs(home)
     const entries = listCatalogEntries(read.state)
     const items = entries.map(entry => {
@@ -436,6 +386,7 @@ export function apply(ctx, rawConfig = {}) {
     return {
       ok: true,
       parent: parentId,
+      ...(includeRow ? { row: { ...read.row, val: read.state } } : {}),
       title: extractSessionTitle(read.record, read.liveSession),
       live: read.liveSession !== undefined,
       cellSync: read.cell !== undefined,
@@ -575,9 +526,16 @@ export function apply(ctx, rawConfig = {}) {
       try {
         assertRowInvariants(row, { ver: row.ver, seq: row.seq, val: outcome.state })
         if (cell !== undefined && liveSession !== undefined) {
+          const views = cell.views
           cell.state = outcome.state
           cell.views = [void 0, void 0]
-          await cacheFace.write(liveSession)
+          try {
+            await cacheFace.write(liveSession)
+          } catch (error) {
+            cell.state = before
+            cell.views = views
+            throw error
+          }
           notifyProjectionChanged(projections, registration, liveSession, cell, ctx.logger)
           result.wrote = 'live-cell+disk'
         } else {
@@ -614,7 +572,7 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     const disk = await buildDiskIndex(home)
-    const keep = (childId) => disk.live.has(childId) || (!options.includeRetired && disk.retired.has(childId))
+    if (!disk.ok) return { ...disk, parentsChanged: 0, ghostsDropped: 0, failures: 1, failureDetails: [disk.error] }
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     const backupDir = join(home, 'tmp', `catalog-prune-backup-${stamp}`)
     const outcome = {
@@ -658,23 +616,21 @@ export function apply(ctx, rawConfig = {}) {
       }
 
       const before = cell?.state ?? row.val
-      for (const chunk of iterateCatalogChunks(before?.head)) {
-        for (const entry of chunk.values) {
-          if (!disk.live.has(entry.childId) && disk.retired.has(entry.childId) && !options.includeRetired) {
-            outcome.retiredHeld += 1
-          }
-        }
-      }
-
-      const filtered = filterCatalogState(before, keep)
-      if (filtered.dropped === 0) continue
-
       const droppedIds = []
-      for (const chunk of iterateCatalogChunks(before?.head)) {
-        for (const entry of chunk.values) {
-          if (!keep(entry.childId)) droppedIds.push(entry.childId)
+      const filtered = filterCatalogState(before, id => {
+        if (disk.live.has(id)) return true
+        if (!options.includeRetired && disk.retired.has(id)) {
+          outcome.retiredHeld += 1
+          return true
         }
-      }
+        if (isActive(id)) {
+          bump('active-child')
+          return true
+        }
+        droppedIds.push(id)
+        return false
+      })
+      if (filtered.dropped === 0) continue
 
       const schema = registration?.def?.stateSchema
       if (schema !== undefined && typeof schema.parse === 'function') {
@@ -702,6 +658,11 @@ export function apply(ctx, rawConfig = {}) {
       }
 
       try {
+        // A child can become live while the backup is written.
+        if (droppedIds.some(isActive)) {
+          bump('active-child')
+          continue
+        }
         const nextRecord = {
           identity: record.identity,
           rows: { ...record.rows, [CATALOG_KEY]: { ...row, val: filtered.state } },
@@ -719,14 +680,18 @@ export function apply(ctx, rawConfig = {}) {
         outcome.parentsChanged += 1
         outcome.ghostsDropped += filtered.dropped
         outcome.changedParents.push(parentId)
-        await addTombstones(parentId, droppedIds)
+        const failure = updateTombstones(parentId, droppedIds)
+        if (failure) throw new Error(failure.error)
       } catch (error) {
         outcome.failures += 1
         outcome.failureDetails.push(`${parentId}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
 
-    if (outcome.failures > 0) outcome.ok = false
+    if (outcome.failures > 0) {
+      outcome.ok = false
+      outcome.error = outcome.failureDetails.join('\n')
+    }
     return toJsonValue(outcome)
   }
 
@@ -772,7 +737,8 @@ export function apply(ctx, rawConfig = {}) {
       }
     }, applyWrite)
     if (applyWrite && edited.ok === true && Array.isArray(edited.dropped) && edited.dropped.length > 0) {
-      await addTombstones(parentId, edited.dropped)
+      const failure = updateTombstones(parentId, edited.dropped)
+      if (failure) return { ...edited, ...failure }
     }
     return edited
   }
@@ -780,13 +746,15 @@ export function apply(ctx, rawConfig = {}) {
   /** Put facts back into one parent's catalog row (the undo side of a prune). */
   async function restoreEntries(parentId, entries, applyWrite) {
     if (!Array.isArray(entries) || entries.length === 0) return { ok: false, error: 'entries 是空的' }
-    if (applyWrite) {
-      await removeTombstones(parentId, entries.map(e => e?.childId).filter(id => typeof id === 'string'))
-    }
-    return editCatalogRow(parentId, (before) => {
+    const edited = await editCatalogRow(parentId, (before) => {
       const merged = mergeCatalogStates(before, entries)
       return { state: merged.state, droppedIds: [], addedIds: merged.added, noop: merged.added.length === 0 }
     }, applyWrite)
+    if (applyWrite && edited.ok) {
+      const failure = updateTombstones(parentId, entries.map(e => e?.childId), true)
+      if (failure) return { ...edited, ...failure }
+    }
+    return edited
   }
 
   /** Drop cold child sessions' own projection-cache records from memory & disk. */
@@ -967,7 +935,8 @@ export function apply(ctx, rawConfig = {}) {
     for (const p of listed.parents) {
       if (p.entries === 0) continue
       const detail = await inspectParent(p.id, dirById)
-      if (!detail.ok || detail.entries === 0) continue
+      if (!detail.ok) return detail
+      if (detail.entries === 0) continue
       parents.push(detail)
       for (const item of detail.items) {
         totalSubagents += 1
@@ -1006,11 +975,11 @@ export function apply(ctx, rawConfig = {}) {
   async function handleDeleteToTrash(body) {
     const parentId = typeof body.parent === 'string' ? body.parent : ''
     if (parentId === '') return { ok: false, error: 'missing parent' }
-    const ids = Array.isArray(body.ids) ? body.ids.filter(id => typeof id === 'string' && id !== '') : []
+    const ids = Array.isArray(body.ids) ? body.ids : []
     if (ids.length === 0) return { ok: false, error: 'ids 是空的' }
     if (ids.includes(parentId)) return { ok: false, error: 'parent 不能出现在 ids 里' }
-    if (ids.some(id => id.startsWith('session-'))) {
-      return { ok: false, error: 'ids 不能包含主会话 id(session- 前缀)' }
+    if (ids.some(id => !isSubagentDirName(id))) {
+      return { ok: false, error: 'ids 必须是子代理 UUID，不能包含主会话 id(session- 前缀)' }
     }
 
     const read = readParentCatalogState(parentId)
@@ -1028,9 +997,9 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     const allowLiveChildren = body.allowLiveChildren === true
-    const isProtected = (id) => {
+    const isProtected = (id, via) => {
       const rt = childRuntimeStatus(id)
-      return rt.running || (!allowLiveChildren && rt.sessionLive)
+      return rt.running || ((via || !allowLiveChildren) && (rt.sessionLive || rt.agentLive))
     }
 
     const entryMeta = new Map()
@@ -1042,6 +1011,9 @@ export function apply(ctx, rawConfig = {}) {
         timeFrom: 'ui-select',
       })
     }
+
+    const missing = ids.filter(id => !entryMeta.has(id))
+    if (missing.length) return { ok: false, error: `子代理不属于父会话 ${parentId}: ${missing.join(', ')}`, missing }
 
     let collected
     try {
@@ -1062,13 +1034,21 @@ export function apply(ctx, rawConfig = {}) {
       })
     }
 
+    // Reading descendant headers yields to the host. Confirm membership again
+    // before taking the snapshot and moving any files.
+    const current = readParentCatalogState(parentId)
+    if (!current.ok) return current
+    const currentIds = new Set(listCatalogEntries(current.state).map(e => e.childId))
+    if (current.row.ver !== CATALOG_STATE_VERSION || ids.some(id => !currentIds.has(id))
+        || (current.liveSession !== undefined && current.cell === undefined)) {
+      return { ok: false, error: '父会话投影已变化，未搬移文件，请刷新后重试' }
+    }
     let moved
     try {
       moved = trashOps.moveTargetsToTrash({
         home,
         parentId,
-        parentRecordPath: trashOps.projPath(home, parentId),
-        parentRow: read.row,
+        parentRow: { ...current.row, val: current.state },
         targets: collected.targets,
       })
     } catch (error) {
@@ -1083,7 +1063,7 @@ export function apply(ctx, rawConfig = {}) {
     if (pruned.ok !== true) {
       return toJsonValue({
         ok: false,
-        error: `目录已移入回收站，但剪投影失败: ${pruned.error}`,
+        error: `目录已移入回收站，${pruned.applied ? '投影已修改' : '剪投影失败'}: ${pruned.error}`,
         trashDir: moved.trashDir,
       })
     }
@@ -1119,37 +1099,33 @@ export function apply(ctx, rawConfig = {}) {
       return { ok: false, error: '路径越界，拒绝恢复' }
     }
 
-    let restored
     try {
-      restored = trashOps.restoreTrashFiles(targetDir)
+      const restored = trashOps.restoreTrashFiles(targetDir, home)
+      const { manifest, childRecords, parentRowBackup } = restored
+      let childCacheRestored = 0
+      if (childRecords.length) {
+        const cr = await restoreChildCache(childRecords)
+        if (!cr.ok) return cr
+        childCacheRestored = cr.restored.length
+      }
+      let parentRestored = null
+      if (parentRowBackup) {
+        const ids = new Set(manifest.items.map(it => it.childId))
+        const entries = listCatalogEntries(parentRowBackup.val).filter(e => ids.has(e.childId))
+        if (entries.length) {
+          parentRestored = await restoreEntries(manifest.parentSession, entries, true)
+          if (!parentRestored.ok) return parentRestored
+        }
+      }
+      trashOps.finishRestore(manifest)
+      return toJsonValue({
+        ok: true, trashName, parentSession: manifest.parentSession,
+        restoredPlaces: restored.restoredPlaces, skippedPlaces: restored.skippedPlaces,
+        parentRestored, childCacheRestored,
+      })
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
-
-    let parentRestored = null
-    if (restored.parentRowBackup && restored.manifest?.parentSession) {
-      const val = restored.parentRowBackup?.val
-      const entries = val && val.head ? listCatalogEntries(val) : []
-      if (entries.length > 0) {
-        parentRestored = await restoreEntries(restored.manifest.parentSession, entries, true)
-      }
-    }
-
-    let childCacheRestored = 0
-    if (restored.childRecords.length > 0) {
-      const cr = await restoreChildCache(restored.childRecords)
-      childCacheRestored = Array.isArray(cr.restored) ? cr.restored.length : 0
-    }
-
-    return toJsonValue({
-      ok: true,
-      trashName,
-      parentSession: restored.manifest?.parentSession ?? null,
-      restoredPlaces: restored.restoredPlaces,
-      skippedPlaces: restored.skippedPlaces,
-      parentRestored,
-      childCacheRestored,
-    })
   }
 
   // ---------------------------------------------------------------------------
@@ -1208,6 +1184,9 @@ export function apply(ctx, rawConfig = {}) {
         route: routePath,
         directoryMutation: DIRECTORY_MUTATION,
         cache: cacheFace !== undefined,
+        ...(Array.isArray(body.ids) ? {
+          children: body.ids.filter(isSubagentDirName).map(id => ({ id, ...childRuntimeStatus(id) })),
+        } : {}),
         parent: parentId === '' ? null : parentId,
         entries,
         live,
@@ -1245,7 +1224,7 @@ export function apply(ctx, rawConfig = {}) {
     if (op === 'list') {
       const parentId = typeof body.parent === 'string' ? body.parent : ''
       if (parentId === '') return { ok: false, error: 'missing parent' }
-      return toJsonValue(await inspectParent(parentId))
+      return toJsonValue(await inspectParent(parentId, null, body.includeRow === true))
     }
     if (op === 'drop-child-cache') {
       const ids = Array.isArray(body.ids) ? body.ids.filter(id => typeof id === 'string') : []
@@ -1482,6 +1461,7 @@ export function apply(ctx, rawConfig = {}) {
         : 86_400_000
       const cutoff = Date.now() - olderThanMs
       const disk = await buildDiskIndex(home)
+      if (!disk.ok) return disk
       const read = readParentCatalogState(parentId)
       if (!read.ok) return { ok: false, error: read.error }
 
@@ -1490,7 +1470,7 @@ export function apply(ctx, rawConfig = {}) {
       const allEntries = listCatalogEntries(read.state)
       for (const entry of allEntries) {
         if (typeof entry.childId !== 'string' || entry.childId.startsWith('session-')) continue
-        if (disk.live.has(entry.childId) || disk.retired.has(entry.childId)) continue
+        if (disk.live.has(entry.childId) || disk.retired.has(entry.childId) || isActive(entry.childId)) continue
         if (typeof entry.childCreatedAt !== 'number' || !Number.isFinite(entry.childCreatedAt)) {
           undated.push(entry.childId)
           continue
@@ -1530,7 +1510,7 @@ export function apply(ctx, rawConfig = {}) {
   async function reconcileLiveSession(session) {
     if (!session || typeof session.id !== 'string') return
     if (reconciledSessions.has(session)) return
-    const tombSet = tombstones.get(session.id)
+    const tombSet = tombstones?.get(session.id)
     if (tombSet === undefined || tombSet.size === 0) return
 
     const projections = getProjections()
@@ -1572,7 +1552,7 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   async function reconcileColdParent(parentId) {
-    const tombSet = tombstones.get(parentId)
+    const tombSet = tombstones?.get(parentId)
     if (tombSet === undefined || tombSet.size === 0) return
     if (getSessions()?.get(parentId) !== undefined) return
     const cacheFace = getCache()
@@ -1600,7 +1580,7 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   async function reconcileAll() {
-    if (tombstones.size === 0) return
+    if (!tombstones?.size) return
     const liveList = getSessions()?.list?.()
     if (Array.isArray(liveList)) {
       for (const session of liveList) {
@@ -1617,7 +1597,7 @@ export function apply(ctx, rawConfig = {}) {
       void reconcileLiveSession(session)
     })
     ctx.on('session/event', (session) => {
-      if (session && typeof session.id === 'string' && tombstones.has(session.id) && !reconciledSessions.has(session)) {
+      if (session && typeof session.id === 'string' && tombstones?.has(session.id) && !reconciledSessions.has(session)) {
         void reconcileLiveSession(session)
       }
     })

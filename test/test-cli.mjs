@@ -111,12 +111,15 @@ try {
       },
     }
 
+    const sessions = new Map([[PARENT_ID, liveParent]])
+    const agents = new Map()
     const ctx = {
       logger: { info() {}, warn() {} },
       get(name) {
         if (name === 'sessionProjectionCache') return cacheFace
         if (name === 'sessionProjections') return { registrations: new Map([['subagentCatalog', { def: { key: 'subagentCatalog', stateVersion: 6 }, cells }]]), listeners: new Set() }
-        if (name === 'sessions') return { get: id => (id === PARENT_ID ? liveParent : undefined) }
+        if (name === 'sessions') return sessions
+        if (name === 'agents') return agents
         return undefined
       },
       tools: { register() {}, get() { return undefined } },
@@ -144,6 +147,24 @@ try {
     await execFileAsync(process.execPath, [path.join(cliDir, 'subagent-clean.mjs'), '--home', tmpHome, '--session', PARENT_ID, '--only', CHILD_1], { encoding: 'utf8' })
     assert.equal(fs.existsSync(child1Dir), true)
     assert.equal(fs.existsSync(grand1Dir), true)
+
+    // SC-04: these IDs never appear in the main parent's catalog.
+    const clean = (...args) => execFileAsync(process.execPath, [
+      path.join(cliDir, 'subagent-clean.mjs'), '--home', tmpHome, '--session', PARENT_ID, ...args,
+    ])
+    const deep = '66666666-6666-4666-8666-666666666666'
+    const deepDir = path.join(projDir, deep)
+    writeZstdHeader(path.join(deepDir, 'session.v4.jsonl.zstd'), { id: deep, parentSession: GRAND_1 })
+    const batch = ['--apply', '--only', [CHILD_1, CHILD_2].join(',')]
+    agents.set(GRAND_1, { status: 'running' })
+    await assert.rejects(clean(...batch), /活跃/)
+    agents.clear()
+    sessions.set(deep, { id: deep })
+    await assert.rejects(clean(...batch, '--include-active'), /活跃/)
+    sessions.delete(deep)
+    for (const dir of [child1Dir, child2Dir, grand1Dir, deepDir]) assert.ok(fs.existsSync(dir))
+    assert.equal(countCatalogEntries(cells.get(liveParent).state), 3)
+    assert.ok(!fs.readdirSync(path.join(tmpHome, 'tmp')).some(name => name.startsWith('subagent-trash-')))
 
     // 3. --apply --only CHILD_1 moves CHILD_1 + GRAND_1 to trash, prunes cell + disk + child cache
     const trashDir = path.join(tmpHome, 'tmp', 'my-trash')
@@ -196,6 +217,31 @@ try {
     assert.equal(how, 'copy+rm')
     assert.equal(fs.existsSync(srcMove), false)
     assert.equal(fs.readFileSync(path.join(dstMove, 'a.txt'), 'utf8'), 'hello-world')
+
+    // SC-01/11: offline writes the actual state and merges only this batch.
+    const first = path.join(tmpHome, 'tmp', 'offline-first')
+    const diskDoc = () => JSON.parse(fs.readFileSync(parentProjFile))
+    const initial = diskDoc()
+    initial.record.rows.subagentCatalog.val.inheritedEventCount = 17
+    fs.writeFileSync(parentProjFile, JSON.stringify(initial))
+    const result = await clean('--apply', '--offline', '--only', CHILD_1, '--trash', first)
+    assert.match(result.stdout, /3 -> 2 条/)
+    const row = diskDoc().record.rows.subagentCatalog
+    assert.equal(row.val.inheritedEventCount, 17)
+    assert.equal(row.seq, 12345)
+    assert.deepEqual(listCatalogEntries(row.val).map(e => e.childId), [CHILD_2, GHOST_1])
+    await clean('--apply', '--offline', '--only', CHILD_2)
+    const later = diskDoc()
+    later.record.rows.subagentCatalog.seq++
+    later.record.rows.subagentCatalog.val.head.values[0].label = 'updated'
+    fs.writeFileSync(parentProjFile, JSON.stringify(later))
+    await clean('--offline', '--restore', first)
+    const restored = diskDoc().record.rows.subagentCatalog
+    assert.equal(restored.seq, 12346)
+    assert.equal(restored.val.head.values[0].label, 'updated')
+    assert.deepEqual(listCatalogEntries(restored.val).map(e => e.childId), [GHOST_1, CHILD_1])
+    const tomb = JSON.parse(fs.readFileSync(path.join(tmpHome, 'storages', 'subagent-cleanup-tombstones.json')))
+    assert.deepEqual(tomb.parents[PARENT_ID], [CHILD_2])
   } finally {
     server.close()
   }
