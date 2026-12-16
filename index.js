@@ -27,7 +27,7 @@ export const inject = ['tools', 'subagents', 'systemPrompt']
 /** Prompt order: beside the subagent delegation sections (116.5/116.6). */
 const SECTION_ORDER = 116.7
 
-export const PLUGIN_VERSION = '0.6.3'
+export const PLUGIN_VERSION = '0.6.4'
 export const CATALOG_STATE_VERSION = 6
 export const CATALOG_KEY = 'subagentCatalog'
 export const CATALOG_CHUNK_CAPACITY = 64
@@ -171,27 +171,119 @@ export function assertRowInvariants(before, after) {
 // ---------------------------------------------------------------------------
 
 function optionalService(ctx, serviceName) {
-  return typeof ctx?.get === 'function' ? ctx.get(serviceName) : undefined
+  if (typeof ctx?.get !== 'function') return undefined
+  try {
+    const nonStrict = ctx.get(serviceName, false)
+    if (nonStrict !== undefined) return nonStrict
+  } catch { /* fallback to 1-arg get */ }
+  try {
+    return ctx.get(serviceName)
+  } catch {
+    return undefined
+  }
 }
 
 function toJsonValue(value) {
   return JSON.parse(JSON.stringify(value))
 }
 
-function notifyProjectionChanged(projections, registration, liveSession, cell, logger) {
+function resolveLiveViewKey(liveSession) {
+  return typeof liveSession?.readonlyView === 'function' ? liveSession.readonlyView() : liveSession
+}
+
+function resolveCatalogHandles(projections, sessionData) {
+  const stateEntry = sessionData?.states?.entries?.get?.(CATALOG_KEY)
+  if (stateEntry !== undefined) {
+    const viewEntry = projections?.viewCells?.get?.(CATALOG_KEY)
+    return {
+      mode: 'v03',
+      stateEntry,
+      viewEntry,
+      legacyReg: undefined,
+      stateSchema: stateEntry.def?.stateSchema,
+      stateVersion: stateEntry.def?.stateVersion ?? viewEntry?.def?.stateVersion,
+      wire: viewEntry?.def?.wire,
+    }
+  }
+  const legacyReg = projections?.registrations?.get?.(CATALOG_KEY)
+  return {
+    mode: legacyReg ? 'legacy' : 'none',
+    stateEntry: undefined,
+    viewEntry: undefined,
+    legacyReg,
+    stateSchema: legacyReg?.def?.stateSchema,
+    stateVersion: legacyReg?.def?.stateVersion,
+    wire: legacyReg?.def?.wire,
+  }
+}
+
+function getLiveCatalogCell(handles, projections, liveSession, ensure = false) {
+  if (liveSession === undefined) return undefined
+  if (handles.mode === 'v03') {
+    const key = resolveLiveViewKey(liveSession)
+    let cell = handles.stateEntry?.cells?.get?.(key)
+    if (cell === undefined && ensure) {
+      if (typeof key?.getState === 'function') {
+        key.getState(CATALOG_KEY)
+      } else {
+        projections?.stateOf?.(liveSession, CATALOG_KEY)
+      }
+      cell = handles.stateEntry?.cells?.get?.(key)
+    }
+    return cell
+  }
+  if (handles.mode === 'legacy') {
+    let cell = handles.legacyReg?.cells?.get?.(liveSession)
+    if (cell === undefined && ensure) {
+      projections?.stateOf?.(liveSession, CATALOG_KEY)
+      cell = handles.legacyReg?.cells?.get?.(liveSession)
+    }
+    return cell
+  }
+  return undefined
+}
+
+function notifyProjectionChanged(projections, handles, liveSession, stateCell, logger) {
   try {
-    const wire = registration?.def?.wire
+    const wire = handles?.wire ?? handles?.def?.wire
     if (wire === undefined || typeof wire.view !== 'function') return
-    const prevView = Array.isArray(cell.views) ? cell.views[1] : undefined
-    const nextRawView = wire.view(cell.state)
-    cell.views = [prevView, nextRawView]
-    const listeners = projections?.listeners
-    if (listeners && typeof listeners[Symbol.iterator] === 'function' && !Object.is(prevView, nextRawView)) {
+    const seq = stateCell?.observedSeq ?? (typeof liveSession?.seq === 'number' ? liveSession.seq - 1 : -1)
+    const nextRawView = wire.view(stateCell.state)
+    let shouldNotify = false
+    if (handles?.mode === 'v03') {
+      const viewKey = resolveLiveViewKey(liveSession)
+      const viewCells = handles.viewEntry?.cells
+      const viewCell = viewCells?.get?.(viewKey)
+      const hadViewCell = viewCell !== undefined
+      const prevView = Array.isArray(viewCell?.views) ? viewCell.views[1] : undefined
+      if (viewCell) {
+        viewCell.previousState = stateCell.state
+        viewCell.views[0] = prevView
+        viewCell.views[1] = nextRawView
+      } else if (viewCells && typeof viewCells.set === 'function') {
+        viewCells.set(viewKey, { previousState: stateCell.state, views: [undefined, nextRawView] })
+      }
+      shouldNotify = !hadViewCell || !Object.is(prevView, nextRawView)
+    } else {
+      const prevView = Array.isArray(stateCell.views) ? stateCell.views[1] : undefined
+      stateCell.views = [prevView, nextRawView]
+      shouldNotify = !Object.is(prevView, nextRawView)
+    }
+    if (shouldNotify) {
       const parsed = wire.viewSchema !== undefined && typeof wire.viewSchema.parse === 'function'
         ? wire.viewSchema.parse(nextRawView)
         : nextRawView
-      for (const listener of listeners) {
-        listener(liveSession, CATALOG_KEY, parsed, cell.observedSeq)
+      const listeners = projections?.listeners
+      if (listeners && typeof listeners[Symbol.iterator] === 'function') {
+        for (const listener of listeners) {
+          listener(liveSession, CATALOG_KEY, parsed, seq)
+        }
+      }
+      const eventListeners = projections?.eventListeners
+      if (eventListeners && typeof eventListeners[Symbol.iterator] === 'function') {
+        for (const listener of eventListeners) {
+          listener(liveSession, [{ key: CATALOG_KEY, val: parsed }], seq)
+        }
       }
     }
   } catch (error) {
@@ -232,6 +324,7 @@ export function apply(ctx, rawConfig = {}) {
 
   const getCache = () => optionalService(ctx, 'sessionProjectionCache')
   const getProjections = () => optionalService(ctx, 'sessionProjections')
+  const getSessionData = () => optionalService(ctx, 'sessionData')
   const getSessions = () => optionalService(ctx, 'sessions')
   const getAgents = () => optionalService(ctx, 'agents')
   const getSessionQuery = () => optionalService(ctx, 'sessionQuery')
@@ -328,9 +421,10 @@ export function apply(ctx, rawConfig = {}) {
     if (row === undefined) return { ok: false, error: `父会话 ${parentId} 的投影里没有 ${CATALOG_KEY} 行(没有子代理)` }
 
     const projections = getProjections()
-    const registration = projections?.registrations?.get(CATALOG_KEY)
+    const handles = resolveCatalogHandles(projections, getSessionData())
+    const registration = handles.legacyReg ?? handles.stateEntry
     const liveSession = getSessions()?.get(parentId)
-    const cell = liveSession === undefined ? undefined : registration?.cells?.get(liveSession)
+    const cell = getLiveCatalogCell(handles, projections, liveSession)
     const state = cell?.state ?? row.val
     return {
       ok: true,
@@ -339,6 +433,7 @@ export function apply(ctx, rawConfig = {}) {
       record,
       row,
       projections,
+      handles,
       registration,
       liveSession,
       cell,
@@ -348,9 +443,16 @@ export function apply(ctx, rawConfig = {}) {
 
   function extractSessionTitle(record, liveSession) {
     try {
-      const titleReg = getProjections()?.registrations?.get('title')
-      const liveTitle = liveSession !== undefined ? titleReg?.cells?.get(liveSession)?.state : undefined
-      if (typeof liveTitle === 'string' && liveTitle.trim() !== '') return liveTitle.trim()
+      if (liveSession !== undefined) {
+        const fromView = typeof liveSession.readonlyView === 'function'
+          ? liveSession.readonlyView()?.getState?.('title')?.value
+          : undefined
+        if (typeof fromView === 'string' && fromView.trim() !== '') return fromView.trim()
+        const fromStateEntry = getSessionData()?.states?.entries?.get?.('title')?.cells?.get?.(resolveLiveViewKey(liveSession))?.state
+        if (typeof fromStateEntry === 'string' && fromStateEntry.trim() !== '') return fromStateEntry.trim()
+        const liveTitle = getProjections()?.registrations?.get?.('title')?.cells?.get?.(liveSession)?.state
+        if (typeof liveTitle === 'string' && liveTitle.trim() !== '') return liveTitle.trim()
+      }
       const diskTitle = record?.rows?.title?.val
       if (typeof diskTitle === 'string' && diskTitle.trim() !== '') return diskTitle.trim()
     } catch { /* ignore */ }
@@ -409,13 +511,14 @@ export function apply(ctx, rawConfig = {}) {
       return { ok: false, error: `投影缓存表不可用: ${error instanceof Error ? error.message : String(error)}` }
     }
     const sessionsFace = getSessions()
-    const reg = getProjections()?.registrations?.get(CATALOG_KEY)
+    const projections = getProjections()
+    const handles = resolveCatalogHandles(projections, getSessionData())
     const parents = []
     for (const [id, record] of table.entries()) {
       const row = record?.rows?.[CATALOG_KEY]
       if (row === undefined) continue
       const liveSession = sessionsFace?.get(id)
-      const cell = liveSession === undefined ? undefined : reg?.cells?.get(liveSession)
+      const cell = getLiveCatalogCell(handles, projections, liveSession)
       const count = countCatalogEntries(cell?.state ?? row.val)
       parents.push({
         id,
@@ -441,13 +544,14 @@ export function apply(ctx, rawConfig = {}) {
       return []
     }
     const sessionsFace = getSessions()
-    const reg = getProjections()?.registrations?.get(CATALOG_KEY)
+    const projections = getProjections()
+    const handles = resolveCatalogHandles(projections, getSessionData())
     const out = []
     for (const [id, record] of table.entries()) {
       if (!id.startsWith('session-')) continue
       const liveSession = sessionsFace?.get(id)
       const row = record?.rows?.[CATALOG_KEY]
-      const cell = liveSession === undefined ? undefined : reg?.cells?.get(liveSession)
+      const cell = getLiveCatalogCell(handles, projections, liveSession)
       const entries = row ? countCatalogEntries(cell?.state ?? row.val) : 0
       out.push({
         id,
@@ -467,7 +571,7 @@ export function apply(ctx, rawConfig = {}) {
     const read = readParentCatalogState(parentId)
     if (!read.ok) return { ok: false, error: read.error }
 
-    const { cacheFace, table, record, row, projections, registration, liveSession, cell } = read
+    const { cacheFace, table, record, row, projections, handles, liveSession, cell } = read
     if (row.ver !== CATALOG_STATE_VERSION) {
       return { ok: false, error: `${CATALOG_KEY} 行版本 ${row.ver} ≠ ${String(CATALOG_STATE_VERSION)}，不动它(留给宿主整键重折)` }
     }
@@ -483,7 +587,7 @@ export function apply(ctx, rawConfig = {}) {
     const before = cell?.state ?? row.val
     const outcome = edit(before)
 
-    const schema = registration?.def?.stateSchema
+    const schema = handles.stateSchema
     if (schema !== undefined && typeof schema.parse === 'function') {
       try {
         schema.parse(outcome.state)
@@ -526,17 +630,17 @@ export function apply(ctx, rawConfig = {}) {
       try {
         assertRowInvariants(row, { ver: row.ver, seq: row.seq, val: outcome.state })
         if (cell !== undefined && liveSession !== undefined) {
-          const views = cell.views
+          const views = handles.mode === 'legacy' ? cell.views : undefined
           cell.state = outcome.state
-          cell.views = [void 0, void 0]
+          if (handles.mode === 'legacy') cell.views = [void 0, void 0]
           try {
             await cacheFace.write(liveSession)
           } catch (error) {
             cell.state = before
-            cell.views = views
+            if (handles.mode === 'legacy') cell.views = views
             throw error
           }
-          notifyProjectionChanged(projections, registration, liveSession, cell, ctx.logger)
+          notifyProjectionChanged(projections, handles, liveSession, cell, ctx.logger)
           result.wrote = 'live-cell+disk'
         } else {
           await table.put(parentId, {
@@ -595,7 +699,7 @@ export function apply(ctx, rawConfig = {}) {
       outcome.skippedByReason[reason] = (outcome.skippedByReason[reason] ?? 0) + 1
     }
     const projections = getProjections()
-    const registration = projections?.registrations?.get(CATALOG_KEY)
+    const handles = resolveCatalogHandles(projections, getSessionData())
     const sessionsFace = getSessions()
 
     for (const [parentId, record] of table.entries()) {
@@ -609,7 +713,7 @@ export function apply(ctx, rawConfig = {}) {
       }
 
       const live = sessionsFace?.get(parentId)
-      const cell = live === undefined ? undefined : registration?.cells?.get(live)
+      const cell = getLiveCatalogCell(handles, projections, live)
       if (live !== undefined && cell === undefined) {
         bump('live-no-cell')
         continue
@@ -632,7 +736,7 @@ export function apply(ctx, rawConfig = {}) {
       })
       if (filtered.dropped === 0) continue
 
-      const schema = registration?.def?.stateSchema
+      const schema = handles.stateSchema
       if (schema !== undefined && typeof schema.parse === 'function') {
         try {
           schema.parse(filtered.state)
@@ -670,9 +774,9 @@ export function apply(ctx, rawConfig = {}) {
         assertRowInvariants(row, nextRecord.rows[CATALOG_KEY])
         if (cell !== undefined && live !== undefined) {
           cell.state = filtered.state
-          cell.views = [void 0, void 0]
+          if (handles.mode === 'legacy') cell.views = [void 0, void 0]
           await cacheFace.write(live)
-          notifyProjectionChanged(projections, registration, live, cell, ctx.logger)
+          notifyProjectionChanged(projections, handles, live, cell, ctx.logger)
         } else {
           await table.put(parentId, nextRecord)
           evictColdObservationCache(getSessionQuery(), parentId)
@@ -845,7 +949,7 @@ export function apply(ctx, rawConfig = {}) {
         available: true,
         enabled: true,
         taskId: active.id,
-        sessionId: active.sessionId,
+        sessionId: active.target?.sessionId ?? active.sessionId ?? '',
         frequency: active.kind === 'weekly' ? 'weekly' : 'daily',
         time: hhmm,
         weekdays: Array.isArray(active.weekdays) ? active.weekdays : [5],
@@ -860,13 +964,18 @@ export function apply(ctx, rawConfig = {}) {
 
   async function reminderSet(body) {
     const schedule = getSchedule()
-    if (schedule === undefined || typeof schedule.catalog !== 'function' || typeof schedule.create !== 'function' || typeof schedule.delete !== 'function') {
+    const canDelete = typeof schedule?.edit === 'function' || typeof schedule?.delete === 'function'
+    if (schedule === undefined || typeof schedule.catalog !== 'function' || typeof schedule.create !== 'function' || !canDelete) {
       return { ok: false, error: '当前 profile 未加载 schedule 服务，无法设置定时提醒' }
     }
     const existing = await schedule.catalog()
     for (const task of existing) {
       if (typeof task?.title === 'string' && task.title.startsWith(REMINDER_TITLE_PREFIX)) {
-        await schedule.delete({ id: task.id, sessionId: task.sessionId })
+        if (typeof schedule.edit === 'function') {
+          await schedule.edit({ id: task.id, action: 'delete' })
+        } else {
+          await schedule.delete({ id: task.id, sessionId: task.sessionId ?? task.target?.sessionId })
+        }
       }
     }
     if (body.enabled !== true) {
@@ -901,11 +1010,24 @@ export function apply(ctx, rawConfig = {}) {
       `如果数量不足 ${minCount} 个，只需简短告诉我目前子代理很干净、无需清理。`,
     ].join('')
 
-    const payload = frequency === 'weekly'
-      ? { title, prompt, weekly: { time: hhmmss, time_zone: timeZone, weekdays } }
-      : { title, prompt, daily: { time: hhmmss, time_zone: timeZone } }
-
-    const created = await schedule.create(sessionId, payload)
+    const usesV03Schedule = typeof schedule.edit === 'function' && typeof schedule.delete !== 'function'
+    let created
+    if (usesV03Schedule) {
+      const timing = frequency === 'weekly'
+        ? { kind: 'weekly', weekly: { time: hhmmss, time_zone: timeZone, weekdays } }
+        : { kind: 'daily', daily: { time: hhmmss, time_zone: timeZone } }
+      created = await schedule.create({
+        title,
+        prompt,
+        timing,
+        target: { kind: 'session', sessionId },
+      })
+    } else {
+      const payload = frequency === 'weekly'
+        ? { title, prompt, weekly: { time: hhmmss, time_zone: timeZone, weekdays } }
+        : { title, prompt, daily: { time: hhmmss, time_zone: timeZone } }
+      created = await schedule.create(sessionId, payload)
+    }
     return toJsonValue({
       ok: true,
       available: true,
@@ -1324,25 +1446,37 @@ export function apply(ctx, rawConfig = {}) {
   // System prompt & model tools
   // ---------------------------------------------------------------------------
 
-  ctx.systemPrompt?.section?.({
-    name: 'tool:subagent-cleanup',
-    order: SECTION_ORDER,
-    text: (context) => {
-      const hasAny = ctx.tools?.get?.(toolList, context?.scope) !== undefined
-        || ctx.tools?.get?.(toolSelf, context?.scope) !== undefined
-        || ctx.tools?.get?.(toolGlobal, context?.scope) !== undefined
-        || ctx.tools?.get?.(toolPurge, context?.scope) !== undefined
-      if (!hasAny) return ''
-      return [
-        `${toolList} 用于只读查看父会话的子代理列表与运行/目录状态。`,
-        `${toolSelf} 治的是"子智能体列表里的幽灵条目":子会话目录早就不在、条目却还赖在列表里、点开报会话不存在。`,
-        `- 所有模型工具**永远不移动、不删除任何会话目录**(删目录只会让幽灵更多),只编辑父会话投影里的 subagentCatalog 行。`,
-        `- 默认 dry-run(只出清单)。要把结果落盘必须先经用户当场确认再传 apply:true。`,
-        `- ${toolPurge} 按「创建时间早于 olderThanMs 且目录已不在」剪条目,同样同步宿主内存 cell,不用重启即刻生效。`,
-        `- 完整的"移目录入可撤回 trash + 同步剪投影 + 撤回"请用命令行脚本 \`cli\\subagent-clean.mjs\`。`,
-      ].join('\n')
-    },
-  })
+  const CLEANUP_GUIDANCE_TEXT = [
+    `${toolList} 用于只读查看父会话的子代理列表与运行/目录状态。`,
+    `${toolSelf} 治的是"子智能体列表里的幽灵条目":子会话目录早就不在、条目却还赖在列表里、点开报会话不存在。`,
+    `- 所有模型工具**永远不移动、不删除任何会话目录**(删目录只会让幽灵更多),只编辑父会话投影里的 subagentCatalog 行。`,
+    `- 默认 dry-run(只出清单)。要把结果落盘必须先经用户当场确认再传 apply:true。`,
+    `- ${toolPurge} 按「创建时间早于 olderThanMs 且目录已不在」剪条目,同样同步宿主内存 cell,不用重启即刻生效。`,
+    `- 完整的"移目录入可撤回 trash + 同步剪投影 + 撤回"请用命令行脚本 \`cli\\subagent-clean.mjs\`。`,
+  ].join('\n')
+
+  const supportsToolGuidance = typeof ctx.tools?.setRoot === 'function'
+  const toolGuidance = supportsToolGuidance
+    ? { section: 'tool:subagent-cleanup', order: 'TOOL_SUBAGENT', text: CLEANUP_GUIDANCE_TEXT }
+    : undefined
+
+  if (!supportsToolGuidance) {
+    ctx.systemPrompt?.section?.({
+      name: 'tool:subagent-cleanup',
+      order: SECTION_ORDER,
+      text: (context) => {
+        const hasTool = (tName) => {
+          try {
+            return ctx.tools?.get?.(tName, context?.scope) !== undefined
+          } catch {
+            return false
+          }
+        }
+        const hasAny = hasTool(toolList) || hasTool(toolSelf) || hasTool(toolGlobal) || hasTool(toolPurge)
+        return hasAny ? CLEANUP_GUIDANCE_TEXT : ''
+      },
+    })
+  }
 
   const jsonOutput = {
     schema: { type: 'object', additionalProperties: true },
@@ -1352,6 +1486,7 @@ export function apply(ctx, rawConfig = {}) {
   ctx.tools.register({
     name: toolList,
     description: '只读列出父会话的子代理条目及状态（是否仍在运行、目录是否存在）。不传 parent 时列出所有含子代理的父会话。',
+    ...(toolGuidance ? { guidance: toolGuidance } : {}),
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1374,6 +1509,7 @@ export function apply(ctx, rawConfig = {}) {
       '子智能体列表里的幽灵条目清理：子会话目录早就不在、条目还赖在列表里、点开报会话不存在时用。'
       + '唯一动作是剪父会话投影里 subagentCatalog 那一行的条目，永远不移动、不删除任何会话目录。'
       + '默认 dry-run 只出清单；要落盘必须先经用户当场确认再传 apply:true。',
+    ...(toolGuidance ? { guidance: toolGuidance } : {}),
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1404,6 +1540,7 @@ export function apply(ctx, rawConfig = {}) {
   ctx.tools.register({
     name: toolGlobal,
     description: `${toolSelf} 的兼容旧别名（等同：只剪幽灵条目，不动目录）。新会话请直接用 ${toolSelf}。`,
+    ...(toolGuidance ? { guidance: toolGuidance } : {}),
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1436,6 +1573,7 @@ export function apply(ctx, rawConfig = {}) {
     description:
       '按「多久以前 + 目录确实不在了」剪掉父会话子代理列表里的条目，连宿主内存里的那份一起剪（不用重启就当场生效）。'
       + '永远不移动、不删除任何会话目录；默认 dry-run，落盘需经用户确认后传 apply:true。',
+    ...(toolGuidance ? { guidance: toolGuidance } : {}),
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1514,16 +1652,12 @@ export function apply(ctx, rawConfig = {}) {
     if (tombSet === undefined || tombSet.size === 0) return
 
     const projections = getProjections()
-    const registration = projections?.registrations?.get(CATALOG_KEY)
-    if (registration === undefined || registration.def?.stateVersion !== CATALOG_STATE_VERSION) return
+    const handles = resolveCatalogHandles(projections, getSessionData())
+    if (handles.mode === 'none' || handles.stateVersion !== CATALOG_STATE_VERSION) return
 
     reconciledSessions.add(session)
     try {
-      let cell = registration.cells?.get(session)
-      if (cell === undefined && typeof projections.stateOf === 'function') {
-        projections.stateOf(session, CATALOG_KEY)
-        cell = registration.cells?.get(session)
-      }
+      const cell = getLiveCatalogCell(handles, projections, session, true)
       if (cell === undefined) {
         reconciledSessions.delete(session)
         return
@@ -1532,14 +1666,14 @@ export function apply(ctx, rawConfig = {}) {
       const filtered = filterCatalogState(cell.state, id => !tombSet.has(id))
       if (filtered.dropped === 0) return
 
-      const schema = registration.def?.stateSchema
+      const schema = handles.stateSchema
       if (schema !== undefined && typeof schema.parse === 'function') {
         schema.parse(filtered.state)
       }
 
       cell.state = filtered.state
-      cell.views = [void 0, void 0]
-      notifyProjectionChanged(projections, registration, session, cell, ctx.logger)
+      if (handles.mode === 'legacy') cell.views = [void 0, void 0]
+      notifyProjectionChanged(projections, handles, session, cell, ctx.logger)
       const cacheFace = getCache()
       if (cacheFace !== undefined && typeof cacheFace.write === 'function') {
         await cacheFace.write(session)
@@ -1564,7 +1698,7 @@ export function apply(ctx, rawConfig = {}) {
       if (row === undefined || row.ver !== CATALOG_STATE_VERSION) return
       const filtered = filterCatalogState(row.val, id => !tombSet.has(id))
       if (filtered.dropped === 0) return
-      const schema = getProjections()?.registrations?.get(CATALOG_KEY)?.def?.stateSchema
+      const schema = resolveCatalogHandles(getProjections(), getSessionData()).stateSchema
       if (schema !== undefined && typeof schema.parse === 'function') {
         schema.parse(filtered.state)
       }

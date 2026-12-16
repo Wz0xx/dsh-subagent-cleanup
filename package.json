@@ -1,6 +1,6 @@
 {
   "name": "dsh-subagent-cleanup",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "DSH NEXT 插件：设置页「子代理总览」+ 回收站一键恢复 + 定时轻量提醒 + 墓碑防重启回魂 + 零依赖 CLI",
   "keywords": [
     "dsh",
@@ -59,7 +59,7 @@
     }
   ],
   "scripts": {
-    "test": "node test/test-cleanup.mjs && node test/test-purge.mjs && node test/test-cli.mjs && node test/test-client.mjs && node test/test-trash.mjs"
+    "test": "node test/test-cleanup.mjs && node test/test-purge.mjs && node test/test-cli.mjs && node test/test-client.mjs && node test/test-trash.mjs && node test/test-dsh030.mjs"
   },
   "dsh": {
     "bundle": {
@@ -76,6 +76,7 @@
     "manifestVersion": 1
   },
   "engines": {
-    "node": ">=24"
+    "node": ">=24",
+    "dsh": ">=0.2.1-rc.2 <0.4.0"
   }
 }
