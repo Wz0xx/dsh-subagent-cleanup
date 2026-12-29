@@ -27,7 +27,7 @@ export const inject = ['tools', 'subagents', 'systemPrompt']
 /** Prompt order: beside the subagent delegation sections (116.5/116.6). */
 const SECTION_ORDER = 116.7
 
-export const PLUGIN_VERSION = '0.6.4'
+export const PLUGIN_VERSION = '0.6.5'
 export const CATALOG_STATE_VERSION = 6
 export const CATALOG_KEY = 'subagentCatalog'
 export const CATALOG_CHUNK_CAPACITY = 64
@@ -230,15 +230,19 @@ function getLiveCatalogCell(handles, projections, liveSession, ensure = false) {
       }
       cell = handles.stateEntry?.cells?.get?.(key)
     }
-    return cell
+    return cell?.failure ? undefined : cell
   }
   if (handles.mode === 'legacy') {
-    let cell = handles.legacyReg?.cells?.get?.(liveSession)
+    // 0.2.3 still exposes registrations, but keys cells by readonlyView.
+    // Earlier 0.2 hosts key by the Session instance itself.
+    const cells = handles.legacyReg?.cells
+    const lookup = () => cells?.get?.(resolveLiveViewKey(liveSession)) ?? cells?.get?.(liveSession)
+    let cell = lookup()
     if (cell === undefined && ensure) {
       projections?.stateOf?.(liveSession, CATALOG_KEY)
-      cell = handles.legacyReg?.cells?.get?.(liveSession)
+      cell = lookup()
     }
-    return cell
+    return cell?.failure ? undefined : cell
   }
   return undefined
 }
@@ -309,9 +313,10 @@ function evictColdObservationCache(sessionQuery, parentId) {
 
 export function apply(ctx, rawConfig = {}) {
   const config = rawConfig && typeof rawConfig === 'object' ? rawConfig : {}
+  const hostHome = optionalService(ctx, 'profileContext')?.home
   const home = resolve(typeof config.home === 'string' && config.home !== ''
     ? config.home
-    : (process.env.DSH_HOME || join(homedir(), '.dsh')))
+    : (hostHome || process.env.DSH_HOME || join(homedir(), '.dsh')))
   const toolList = typeof config.toolList === 'string' && config.toolList !== '' ? config.toolList : 'subagent_list'
   const toolSelf = typeof config.toolSelf === 'string' && config.toolSelf !== '' ? config.toolSelf : 'subagent_cleanup'
   const toolGlobal = typeof config.toolGlobal === 'string' && config.toolGlobal !== '' ? config.toolGlobal : 'subagent_cleanup_global'
@@ -335,6 +340,21 @@ export function apply(ctx, rawConfig = {}) {
   // ---------------------------------------------------------------------------
 
   const reconciledSessions = new WeakSet()
+  // External providers have neither a local Agent nor a Session. Retain
+  // lifecycle IDs only, and never let an old end clear a newer activation.
+  const externalRuns = new Map()
+  if (typeof ctx?.on === 'function') {
+    ctx.on('subagent/start', info => {
+      if (!info?.id) return
+      externalRuns.delete(info.id)
+      if (info.local === false) externalRuns.set(info.id, info.runId)
+    })
+    ctx.on('subagent/end', info => {
+      if (!info?.id) return
+      const run = externalRuns.get(info.id)
+      if (!run || !info.runId || run === info.runId) externalRuns.delete(info.id)
+    })
+  }
   let tombstones
   try {
     tombstones = trashOps.readTombstones(home)
@@ -372,14 +392,27 @@ export function apply(ctx, rawConfig = {}) {
       for (const [root, ids] of [['sessions', live], ['tmp', retired]]) {
         const dir = join(homeDir, root)
         for (const entry of await scan(dir, { withFileTypes: true })) {
-          if (!entry.isDirectory()) continue
+          if (!entry.isDirectory() || entry.name === '.segments') continue
           if (root === 'tmp' && !entry.name.startsWith('subagents-retired-')) continue
           for (const id of await scan(join(dir, entry.name))) {
             if (isSubagentDirName(id)) ids.add(id)
           }
         }
       }
-      return { ok: true, live, retired }
+      const persistence = optionalService(ctx, 'sessionPersistence')
+      let backend
+      let customRoot = false
+      if (typeof persistence?.persistenceId === 'string') {
+        try {
+          const spec = JSON.parse(persistence.persistenceId)
+          if (Array.isArray(spec)) {
+            backend = spec[0]
+            customRoot = typeof spec[1] === 'string' && resolve(spec[1]) !== resolve(homeDir, 'sessions')
+          }
+        } catch { /* older and custom stores may use opaque identifiers */ }
+      }
+      const shared = backend === 'sqlite' || trashOps.hasSharedStorage(homeDir)
+      return { ok: true, live, retired, persistence, shared, customRoot }
     } catch (error) {
       return { ok: false, error: error.message }
     }
@@ -395,8 +428,45 @@ export function apply(ctx, rawConfig = {}) {
     const agent = getAgents()?.get(childId)
     const agentLive = agent !== undefined
     const agentStatus = agent && typeof agent.status === 'string' ? agent.status : null
-    const running = agentStatus === 'running'
-    return { sessionLive, agentLive, agentStatus, running }
+    const externalActive = externalRuns.has(childId)
+    const running = agentStatus === 'running' || externalActive
+    return { sessionLive, agentLive, agentStatus, running, externalActive }
+  }
+
+  // A missing UUID directory is not evidence of a missing session in DSH
+  // 0.3/0.4. Never infer absence for external providers or an unreadable store.
+  async function entryStorage(entry, disk) {
+    const id = entry.childId
+    const held = { ghost: false, catalogOnly: true, protected: true }
+    if (!isSubagentDirName(id)) return { ...held, storage: 'unsupported-id' }
+    if (entry.mode === 'external') return { ...held, storage: 'external', protected: false }
+    if (trashOps.isCatalogOnlyMode(entry.mode)) return { ...held, storage: 'unknown-mode' }
+    const catalogOnly = disk.shared || disk.customRoot
+    if (disk.live.has(id) && !catalogOnly) {
+      return { ghost: false, catalogOnly: false, protected: false, storage: 'directory' }
+    }
+    const store = disk.persistence
+    if (typeof store?.stat === 'function') {
+      let timer
+      const controller = new AbortController()
+      try {
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => { controller.abort(); reject(new Error('stat timeout')) }, 4000)
+        })
+        const snapshot = await Promise.race([store.stat(id, { signal: controller.signal }), timeout])
+        if (snapshot !== undefined) {
+          return { ...held, storage: disk.shared ? 'shared' : 'persisted', protected: false }
+        }
+      } catch {
+        return { ...held, storage: 'unavailable' }
+      } finally {
+        clearTimeout(timer)
+      }
+    } else if (catalogOnly || store != null) {
+      return { ...held, storage: 'unavailable' }
+    }
+    if (disk.live.has(id)) return { ...held, storage: 'unconfirmed-directory' }
+    return { ghost: true, catalogOnly, protected: false, storage: 'missing' }
   }
 
   function catalogBackupDir() {
@@ -415,6 +485,7 @@ export function apply(ctx, rawConfig = {}) {
     } catch (error) {
       return { ok: false, error: `投影缓存表不可用: ${error instanceof Error ? error.message : String(error)}` }
     }
+    if (typeof table?.get !== 'function') return { ok: false, error: '投影缓存表未就绪' }
     const record = table.get(parentId)
     if (record === undefined) return { ok: false, error: `没有父会话 ${parentId} 的投影记录` }
     const row = record.rows?.[CATALOG_KEY]
@@ -424,7 +495,7 @@ export function apply(ctx, rawConfig = {}) {
     const handles = resolveCatalogHandles(projections, getSessionData())
     const registration = handles.legacyReg ?? handles.stateEntry
     const liveSession = getSessions()?.get(parentId)
-    const cell = getLiveCatalogCell(handles, projections, liveSession)
+    const cell = getLiveCatalogCell(handles, projections, liveSession, true)
     const state = cell?.state ?? row.val
     return {
       ok: true,
@@ -459,17 +530,21 @@ export function apply(ctx, rawConfig = {}) {
     return null
   }
 
-  async function inspectParent(parentId, preindexedDirs = null, includeRow = false) {
+  async function inspectParent(parentId, preindexedDirs = null, includeRow = false, index = null) {
     const read = readParentCatalogState(parentId)
     if (!read.ok) return read
-    const disk = await buildDiskIndex(home)
+    const disk = index ?? await buildDiskIndex(home)
     if (!disk.ok) return disk
     const dirById = preindexedDirs ?? trashOps.indexSubagentDirs(home)
     const entries = listCatalogEntries(read.state)
-    const items = entries.map(entry => {
+    const items = []
+    for (const entry of entries) {
+      const storage = await entryStorage(entry, disk)
       const rt = childRuntimeStatus(entry.childId)
-      const dirInfo = dirById.get(entry.childId)
-      return {
+      const protectedItem = storage.protected || rt.running || rt.sessionLive || rt.agentLive
+        || read.row.ver !== CATALOG_STATE_VERSION || (read.liveSession !== undefined && read.cell === undefined)
+      const dirInfo = storage.catalogOnly ? undefined : dirById.get(entry.childId)
+      items.push({
         id: entry.childId,
         label: typeof entry.label === 'string' ? entry.label : null,
         name: typeof entry.name === 'string' ? entry.name : null,
@@ -479,12 +554,12 @@ export function apply(ctx, rawConfig = {}) {
         retiredExists: disk.retired.has(entry.childId),
         sizeBytes: dirInfo?.size ?? 0,
         filesCount: dirInfo?.files ?? 0,
-        sessionLive: rt.sessionLive,
-        agentLive: rt.agentLive,
-        agentStatus: rt.agentStatus,
-        running: rt.running,
-      }
-    })
+        ...rt,
+        ...storage,
+        protected: protectedItem,
+        ghost: storage.ghost && !protectedItem && !disk.retired.has(entry.childId),
+      })
+    }
     return {
       ok: true,
       parent: parentId,
@@ -510,6 +585,7 @@ export function apply(ctx, rawConfig = {}) {
     } catch (error) {
       return { ok: false, error: `投影缓存表不可用: ${error instanceof Error ? error.message : String(error)}` }
     }
+    if (typeof table?.entries !== 'function') return { ok: false, error: '投影缓存表未就绪' }
     const sessionsFace = getSessions()
     const projections = getProjections()
     const handles = resolveCatalogHandles(projections, getSessionData())
@@ -518,7 +594,7 @@ export function apply(ctx, rawConfig = {}) {
       const row = record?.rows?.[CATALOG_KEY]
       if (row === undefined) continue
       const liveSession = sessionsFace?.get(id)
-      const cell = getLiveCatalogCell(handles, projections, liveSession)
+      const cell = getLiveCatalogCell(handles, projections, liveSession, true)
       const count = countCatalogEntries(cell?.state ?? row.val)
       parents.push({
         id,
@@ -567,7 +643,16 @@ export function apply(ctx, rawConfig = {}) {
   /**
    * Apply one edit to a parent's `subagentCatalog` row, cell first.
    */
-  async function editCatalogRow(parentId, edit, applyWrite) {
+  // Backups and storage probes yield to the host. Re-check both the live
+  // cell and the cold projection before writing a snapshot obtained earlier.
+  function stillCurrent(parentId, record, live, cell, before) {
+    const current = readParentCatalogState(parentId)
+    if (!current.ok || current.liveSession !== live || current.cell !== cell) return false
+    if (cell && cell.state !== before) return false
+    return current.record === record || JSON.stringify(current.record) === JSON.stringify(record)
+  }
+
+  async function editCatalogRow(parentId, edit, applyWrite, guard) {
     const read = readParentCatalogState(parentId)
     if (!read.ok) return { ok: false, error: read.error }
 
@@ -628,6 +713,9 @@ export function apply(ctx, rawConfig = {}) {
         return { ok: false, error: `备份投影行失败，什么都没写: ${error instanceof Error ? error.message : String(error)}` }
       }
       try {
+        if (!stillCurrent(parentId, record, liveSession, cell, before) || (guard && !guard())) {
+          return { ok: false, error: '备份期间会话或目录已变化，请刷新后重试', backup: result.backup }
+        }
         assertRowInvariants(row, { ver: row.ver, seq: row.seq, val: outcome.state })
         if (cell !== undefined && liveSession !== undefined) {
           const views = handles.mode === 'legacy' ? cell.views : undefined
@@ -636,8 +724,10 @@ export function apply(ctx, rawConfig = {}) {
           try {
             await cacheFace.write(liveSession)
           } catch (error) {
-            cell.state = before
-            if (handles.mode === 'legacy') cell.views = views
+            if (cell.state === outcome.state) {
+              cell.state = before
+              if (handles.mode === 'legacy') cell.views = views
+            }
             throw error
           }
           notifyProjectionChanged(projections, handles, liveSession, cell, ctx.logger)
@@ -675,6 +765,7 @@ export function apply(ctx, rawConfig = {}) {
       return { ok: false, error: `投影缓存表不可用: ${error instanceof Error ? error.message : String(error)}` }
     }
 
+    if (typeof table?.entries !== 'function') return { ok: false, error: '投影缓存表未就绪' }
     const disk = await buildDiskIndex(home)
     if (!disk.ok) return { ...disk, parentsChanged: 0, ghostsDropped: 0, failures: 1, failureDetails: [disk.error] }
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
@@ -713,27 +804,35 @@ export function apply(ctx, rawConfig = {}) {
       }
 
       const live = sessionsFace?.get(parentId)
-      const cell = getLiveCatalogCell(handles, projections, live)
+      const cell = getLiveCatalogCell(handles, projections, live, true)
       if (live !== undefined && cell === undefined) {
         bump('live-no-cell')
         continue
       }
 
       const before = cell?.state ?? row.val
-      const droppedIds = []
-      const filtered = filterCatalogState(before, id => {
-        if (disk.live.has(id)) return true
+      const drop = new Set()
+      const held = new Set()
+      for (const entry of listCatalogEntries(before)) {
+        const id = entry.childId
         if (!options.includeRetired && disk.retired.has(id)) {
           outcome.retiredHeld += 1
-          return true
-        }
-        if (isActive(id)) {
+          held.add(id)
+        } else if (isActive(id)) {
           bump('active-child')
-          return true
+          held.add(id)
+        } else {
+          const storage = await entryStorage(entry, disk)
+          if (storage.ghost && id !== parentId) drop.add(id)
+          else {
+            held.add(id)
+            if (storage.catalogOnly) bump(storage.storage)
+          }
         }
-        droppedIds.push(id)
-        return false
-      })
+      }
+      for (const id of held) drop.delete(id)
+      const droppedIds = [...drop]
+      const filtered = filterCatalogState(before, id => !drop.has(id))
       if (filtered.dropped === 0) continue
 
       const schema = handles.stateSchema
@@ -762,6 +861,10 @@ export function apply(ctx, rawConfig = {}) {
       }
 
       try {
+        if (!stillCurrent(parentId, record, live, cell, before)) {
+          bump('catalog-changed')
+          continue
+        }
         // A child can become live while the backup is written.
         if (droppedIds.some(isActive)) {
           bump('active-child')
@@ -773,9 +876,18 @@ export function apply(ctx, rawConfig = {}) {
         }
         assertRowInvariants(row, nextRecord.rows[CATALOG_KEY])
         if (cell !== undefined && live !== undefined) {
+          const views = cell.views
           cell.state = filtered.state
           if (handles.mode === 'legacy') cell.views = [void 0, void 0]
-          await cacheFace.write(live)
+          try {
+            await cacheFace.write(live)
+          } catch (error) {
+            if (cell.state === filtered.state) {
+              cell.state = before
+              if (handles.mode === 'legacy') cell.views = views
+            }
+            throw error
+          }
           notifyProjectionChanged(projections, handles, live, cell, ctx.logger)
         } else {
           await table.put(parentId, nextRecord)
@@ -812,7 +924,7 @@ export function apply(ctx, rawConfig = {}) {
     const blocked = []
     for (const id of cleanIds) {
       const st = childRuntimeStatus(id)
-      if (st.running || (!allowLiveChildren && st.sessionLive)) {
+      if (st.running || (!allowLiveChildren && (st.sessionLive || st.agentLive))) {
         blocked.push({ id, ...st })
       }
     }
@@ -839,7 +951,7 @@ export function apply(ctx, rawConfig = {}) {
         missingIds: [...drop].filter(id => !found.has(id)),
         noop: filtered.dropped === 0,
       }
-    }, applyWrite)
+    }, applyWrite, () => cleanIds.every(id => allowLiveChildren ? !childRuntimeStatus(id).running : !isActive(id)))
     if (applyWrite && edited.ok === true && Array.isArray(edited.dropped) && edited.dropped.length > 0) {
       const failure = updateTombstones(parentId, edited.dropped)
       if (failure) return { ...edited, ...failure }
@@ -962,23 +1074,30 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  async function reminderSet(body) {
+  let pendingReminder = Promise.resolve()
+  function reminderSet(body) {
+    const result = pendingReminder.then(() => saveReminder(body))
+    pendingReminder = result.catch(() => {})
+    return result
+  }
+
+  async function saveReminder(body) {
     const schedule = getSchedule()
     const canDelete = typeof schedule?.edit === 'function' || typeof schedule?.delete === 'function'
     if (schedule === undefined || typeof schedule.catalog !== 'function' || typeof schedule.create !== 'function' || !canDelete) {
       return { ok: false, error: '当前 profile 未加载 schedule 服务，无法设置定时提醒' }
     }
-    const existing = await schedule.catalog()
-    for (const task of existing) {
-      if (typeof task?.title === 'string' && task.title.startsWith(REMINDER_TITLE_PREFIX)) {
-        if (typeof schedule.edit === 'function') {
-          await schedule.edit({ id: task.id, action: 'delete' })
-        } else {
-          await schedule.delete({ id: task.id, sessionId: task.sessionId ?? task.target?.sessionId })
-        }
-      }
+    if (typeof body.enabled !== 'boolean') return { ok: false, error: '请明确指定 enabled' }
+    const existing = (await schedule.catalog()).filter(task =>
+      typeof task?.title === 'string' && task.title.startsWith(REMINDER_TITLE_PREFIX))
+    const remove = async task => {
+      const result = typeof schedule.edit === 'function'
+        ? await schedule.edit({ id: task.id, action: 'delete', expectedUpdatedAt: task.updatedAt ?? null })
+        : await schedule.delete({ id: task.id, sessionId: task.sessionId ?? task.target?.sessionId })
+      if (result?.code || result?.deleted === false) throw new Error('提醒已变化，请刷新后重试')
     }
-    if (body.enabled !== true) {
+    if (!body.enabled) {
+      for (const task of existing) await remove(task)
       return toJsonValue({ ok: true, available: true, enabled: false })
     }
 
@@ -987,18 +1106,18 @@ export function apply(ctx, rawConfig = {}) {
       return { ok: false, error: '请选择一个有效的主会话 (session- 前缀)' }
     }
     const rawTime = typeof body.time === 'string' ? body.time.trim() : '21:30'
-    if (!/^\d{2}:\d{2}(:\d{2})?$/.test(rawTime)) {
+    if (!/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(rawTime)) {
       return { ok: false, error: `时间格式无效 (${rawTime})，应为 HH:mm` }
     }
     const hhmmss = rawTime.length === 5 ? `${rawTime}:00` : rawTime
     const timeZone = typeof body.timeZone === 'string' && body.timeZone.trim() !== ''
       ? body.timeZone.trim()
       : (Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai')
-    const frequency = body.frequency === 'weekly' ? 'weekly' : 'daily'
-    const weekdays = Array.isArray(body.weekdays)
-      ? body.weekdays.map(Number).filter(d => Number.isInteger(d) && d >= 1 && d <= 7)
-      : [5]
-    if (frequency === 'weekly' && weekdays.length === 0) {
+    try { new Intl.DateTimeFormat('en', { timeZone }) } catch { return { ok: false, error: '时区无效' } }
+    const frequency = body.frequency ?? 'daily'
+    if (!['daily', 'weekly'].includes(frequency)) return { ok: false, error: '提醒频率无效' }
+    const weekdays = Array.isArray(body.weekdays) ? [...new Set(body.weekdays.map(Number))] : [5]
+    if (frequency === 'weekly' && (!weekdays.length || weekdays.some(d => !Number.isInteger(d) || d < 1 || d > 7))) {
       return { ok: false, error: '按周提醒至少需要选择一天' }
     }
     const minCountRaw = Number(body.minCount)
@@ -1016,18 +1135,24 @@ export function apply(ctx, rawConfig = {}) {
       const timing = frequency === 'weekly'
         ? { kind: 'weekly', weekly: { time: hhmmss, time_zone: timeZone, weekdays } }
         : { kind: 'daily', daily: { time: hhmmss, time_zone: timeZone } }
-      created = await schedule.create({
-        title,
-        prompt,
-        timing,
-        target: { kind: 'session', sessionId },
-      })
+      const request = { title, prompt, timing, target: { kind: 'session', sessionId } }
+      const current = existing.find(task => task.status === 'active')
+      // Modern hosts provide an atomic update with optimistic concurrency.
+      // Older/incomplete services can create first and retire the old task last.
+      if (current && (typeof schedule.view === 'function' || 'updatedAt' in current)) {
+        created = await schedule.edit({ id: current.id, action: 'update',
+          expectedUpdatedAt: current.updatedAt ?? null, patch: request })
+      } else {
+        created = await schedule.create(request)
+      }
     } else {
       const payload = frequency === 'weekly'
         ? { title, prompt, weekly: { time: hhmmss, time_zone: timeZone, weekdays } }
         : { title, prompt, daily: { time: hhmmss, time_zone: timeZone } }
       created = await schedule.create(sessionId, payload)
     }
+    if (!created?.id || created.code) return { ok: false, error: '提醒保存失败或已被修改，请刷新后重试' }
+    for (const task of existing) if (task.id !== created.id) await remove(task)
     return toJsonValue({
       ok: true,
       available: true,
@@ -1046,7 +1171,9 @@ export function apply(ctx, rawConfig = {}) {
   async function buildOverview() {
     const listed = listParents()
     if (!listed.ok) return listed
-    const dirById = trashOps.indexSubagentDirs(home)
+    const disk = await buildDiskIndex(home)
+    if (!disk.ok) return disk
+    const dirById = disk.shared || disk.customRoot ? new Map() : trashOps.indexSubagentDirs(home)
     const parents = []
     let totalSubagents = 0
     let runningCount = 0
@@ -1056,7 +1183,7 @@ export function apply(ctx, rawConfig = {}) {
 
     for (const p of listed.parents) {
       if (p.entries === 0) continue
-      const detail = await inspectParent(p.id, dirById)
+      const detail = await inspectParent(p.id, dirById, false, disk)
       if (!detail.ok) return detail
       if (detail.entries === 0) continue
       parents.push(detail)
@@ -1064,8 +1191,8 @@ export function apply(ctx, rawConfig = {}) {
         totalSubagents += 1
         totalBytes += Number(item.sizeBytes) || 0
         if (item.running) runningCount += 1
-        if (!item.dirExists) ghostCount += 1
-        if (!item.running && !item.sessionLive) cleanableCount += 1
+        if (item.ghost) ghostCount += 1
+        if (!item.protected) cleanableCount += 1
       }
     }
 
@@ -1124,9 +1251,17 @@ export function apply(ctx, rawConfig = {}) {
       return rt.running || ((via || !allowLiveChildren) && (rt.sessionLive || rt.agentLive))
     }
 
+    const disk = await buildDiskIndex(home)
+    if (!disk.ok) return disk
     const entryMeta = new Map()
+    const selected = new Set(ids)
     for (const e of listCatalogEntries(read.state)) {
+      if (!selected.has(e.childId)) continue
+      const storage = await entryStorage(e, disk)
+      if (storage.protected) return { ok: false, error: '存储状态或子代理类型未确认，未移动文件' }
       entryMeta.set(e.childId, {
+        mode: e.mode,
+        catalogOnly: storage.catalogOnly,
         name: e.name ?? null,
         label: e.label ?? null,
         createdAt: e.childCreatedAt ?? null,
@@ -1160,8 +1295,17 @@ export function apply(ctx, rawConfig = {}) {
     // before taking the snapshot and moving any files.
     const current = readParentCatalogState(parentId)
     if (!current.ok) return current
+    if (body.expectedIds !== undefined) {
+      const expected = new Set(Array.isArray(body.expectedIds) ? body.expectedIds : [])
+      if (body.expectedSeq !== current.row.seq || expected.size !== collected.targets.length
+          || collected.targets.some(t => !expected.has(t.childId))) {
+        return { ok: false, error: '预览后清单或投影已变化，未移动文件，请重新预览' }
+      }
+    }
     const currentIds = new Set(listCatalogEntries(current.state).map(e => e.childId))
-    if (current.row.ver !== CATALOG_STATE_VERSION || ids.some(id => !currentIds.has(id))
+    if (!stillCurrent(parentId, read.record, read.liveSession, read.cell, read.state)
+        || collected.targets.some(t => isProtected(t.childId, t.via))
+        || current.row.ver !== CATALOG_STATE_VERSION || ids.some(id => !currentIds.has(id))
         || (current.liveSession !== undefined && current.cell === undefined)) {
       return { ok: false, error: '父会话投影已变化，未搬移文件，请刷新后重试' }
     }
@@ -1191,8 +1335,9 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     let childCacheDropped = 0
-    if (moved.allDroppedIds.length > 0) {
-      const dc = await dropChildCache(moved.allDroppedIds)
+    const physicalIds = collected.targets.filter(t => !t.catalogOnly).map(t => t.childId)
+    if (physicalIds.length > 0) {
+      const dc = await dropChildCache(physicalIds)
       childCacheDropped = Array.isArray(dc.dropped) ? dc.dropped.length : 0
     }
 
@@ -1200,6 +1345,7 @@ export function apply(ctx, rawConfig = {}) {
       ...pruned,
       trashDir: moved.trashDir,
       movedCount: moved.movedCount,
+      catalogOnlyCount: collected.targets.length - physicalIds.length,
       childCacheDropped,
     })
   }
@@ -1304,6 +1450,7 @@ export function apply(ctx, rawConfig = {}) {
         plugin: name,
         version: PLUGIN_VERSION,
         route: routePath,
+        managedTrash: true,
         directoryMutation: DIRECTORY_MUTATION,
         cache: cacheFace !== undefined,
         ...(Array.isArray(body.ids) ? {
@@ -1608,7 +1755,8 @@ export function apply(ctx, rawConfig = {}) {
       const allEntries = listCatalogEntries(read.state)
       for (const entry of allEntries) {
         if (typeof entry.childId !== 'string' || entry.childId.startsWith('session-')) continue
-        if (disk.live.has(entry.childId) || disk.retired.has(entry.childId) || isActive(entry.childId)) continue
+        if (disk.retired.has(entry.childId) || isActive(entry.childId)) continue
+        if (!(await entryStorage(entry, disk)).ghost) continue
         if (typeof entry.childCreatedAt !== 'number' || !Number.isFinite(entry.childCreatedAt)) {
           undated.push(entry.childId)
           continue
@@ -1617,7 +1765,7 @@ export function apply(ctx, rawConfig = {}) {
         candidates.push(entry.childId)
       }
 
-      if (args?.apply !== true) {
+      if (args?.apply !== true || candidates.length === 0) {
         return toJsonValue({
           ok: true,
           applied: false,
@@ -1631,6 +1779,9 @@ export function apply(ctx, rawConfig = {}) {
         })
       }
 
+      if (!stillCurrent(parentId, read.record, read.liveSession, read.cell, read.state)) {
+        return { ok: false, error: '检查存储期间目录已变化，请刷新后重试' }
+      }
       const written = await pruneIds(parentId, candidates, true)
       return toJsonValue({
         ...written,

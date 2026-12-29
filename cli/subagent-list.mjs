@@ -10,6 +10,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { hasSharedStorage, isCatalogOnlyMode } from '../lib/trash-ops.mjs'
 import { resolveHome, resolvePluginEndpoint, pluginCall } from './endpoint.mjs'
 
 function parseArgs(argv) {
@@ -17,6 +18,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]
     if (a === '--all') out.all = true
+    else if (a === '--login-stdin') out.loginStdin = true
     else if (a === '--full') out.full = true
     else if (a === '--json') out.json = true
     else if (a === '--home') out.home = argv[++i] ?? null
@@ -39,6 +41,7 @@ const HELP = `查子代理列表（零外部依赖，只读）
   node cli/subagent-list.mjs <parentId> --full     列出全部条目（默认前 30 条）
   node cli/subagent-list.mjs --json                JSON 格式输出
   node cli/subagent-list.mjs --home <dir>          指定 DSH home（默认 ~/.dsh）
+  node cli/subagent-list.mjs --login-stdin         从管道读取本机同源 DSH Web 启动链接（仅本次）
   node cli/subagent-list.mjs --base <url>          指定宿主地址（默认自动读取 endpoint 文件）`
 
 function fmtTime(ms) {
@@ -51,7 +54,7 @@ function readDiskIndex(home) {
   const sessionsDir = path.join(home, 'sessions')
   if (!fs.existsSync(sessionsDir)) return live
   for (const proj of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
-    if (!proj.isDirectory()) continue
+    if (!proj.isDirectory() || proj.name === '.segments') continue
     try {
       for (const id of fs.readdirSync(path.join(sessionsDir, proj.name))) {
         if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) live.add(id)
@@ -98,6 +101,7 @@ function readParentFromDisk(home, parentId) {
   const row = json?.record?.rows?.subagentCatalog
   if (!row) return { ok: false, error: `父会话 ${parentId} 没有 subagentCatalog 行` }
   const diskLive = readDiskIndex(home)
+  const shared = hasSharedStorage(home)
   const chunks = []
   for (let node = row.val?.head; node !== undefined; node = node.previous) chunks.push(node.values || [])
   chunks.reverse()
@@ -111,6 +115,8 @@ function readParentFromDisk(home, parentId) {
         mode: typeof e.mode === 'string' ? e.mode : null,
         createdAt: typeof e.childCreatedAt === 'number' ? e.childCreatedAt : null,
         dirExists: diskLive.has(e.childId),
+        catalogOnly: shared || isCatalogOnlyMode(e.mode),
+        ghost: !shared && !isCatalogOnlyMode(e.mode) && !diskLive.has(e.childId),
         retiredExists: false,
         sessionLive: null,
         agentLive: null,
@@ -137,7 +143,11 @@ if (opts.help) {
 }
 
 const home = resolveHome(opts.home)
-const probe = await resolvePluginEndpoint(home, opts.base)
+const probe = await resolvePluginEndpoint(home, opts.base, undefined, opts.loginStdin)
+if (opts.loginStdin && !probe.ok) {
+  console.error(`✗ ${probe.reason}`)
+  process.exit(1)
+}
 const source = probe.ok ? 'plugin-live' : 'offline-disk'
 
 if (!opts.parentId || opts.all) {
@@ -183,7 +193,7 @@ const shown = opts.full ? data.items : data.items.slice(0, 30)
 for (const item of shown) {
   const flags = [
     item.mode || '?',
-    item.dirExists ? 'dir' : 'GHOST',
+    item.catalogOnly ? 'catalog-only' : (item.ghost ?? !item.dirExists) ? 'GHOST' : 'dir',
     item.running ? 'RUNNING' : item.sessionLive ? 'live' : 'cold',
   ].join(',')
   const title = (item.label || item.name || '').slice(0, 36).padEnd(38)

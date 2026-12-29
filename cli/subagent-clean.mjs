@@ -8,6 +8,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   CATALOG_KEY,
   CATALOG_STATE_VERSION,
@@ -19,6 +20,9 @@ import {
 } from '../index.js'
 import {
   collectTargetPlaces,
+  hasSharedStorage,
+  isCatalogOnlyMode,
+  sessionLog,
   indexSubagentDirs,
   moveTargetsToTrash,
   restoreTrashFiles,
@@ -75,6 +79,7 @@ function parseArgs(argv) {
       case '--older-than': case '-o': out.olderThan = val(); break
       case '--only': out.only = val().split(',').map(s => s.trim()).filter(Boolean); break
       case '--apply': out.apply = true; break
+      case '--login-stdin': out.loginStdin = true; break
       case '--offline': out.offline = true; break
       case '--restore': out.restore = val(); break
       case '--trash': out.trash = val(); break
@@ -106,6 +111,7 @@ const HELP = `安全清理子代理（零外部依赖，默认 dry-run）
   --only <id,id,…>           定点只删这几个子代理 id（绕过时间条件）
   --older-than, -o <时长>    按创建时间筛选：30m / 12h / 1d / 7d（默认 1d）
   --apply                    真正执行（默认 dry-run：一个字节都不动）
+  --login-stdin              从管道读取本机同源 DSH Web 启动链接（仅本次）
   --offline                  仅在确认 DSH 已完全停机时使用，直接修改磁盘投影
   --restore <trashDir>       把某次 --apply 的 trash 原样搬回并回填投影行
   --trash <dir>              指定 trash 目录（默认 <DSH_HOME>\\tmp\\subagent-trash-<时间戳>）
@@ -163,6 +169,7 @@ async function buildPlan(opts, home, probe) {
   let parentId = opts.session || 'latest'
   let latestCandidates = null
   if (parentId === 'latest') {
+    if (opts.apply) die('latest 仅作预览；执行清理时请显式指定 --session <父会话id>')
     const mains = listMainSessions(home).filter(m => m.entries > 0)
     if (mains.length === 0) die('投影缓存里没有任何含子代理的主会话')
     parentId = mains[0].id
@@ -174,8 +181,7 @@ async function buildPlan(opts, home, probe) {
   }
 
   const rec = readRecord(home, parentId)
-  if (rec === undefined) die(`找不到父会话投影记录 ${projPath(home, parentId)}`)
-  const row = rec.record?.rows?.[CATALOG_KEY]
+  const row = rec?.record?.rows?.[CATALOG_KEY]
 
   // 优先从插件实时内存拿当前 catalog 列表与运行状态
   let liveCatalog = null
@@ -188,6 +194,7 @@ async function buildPlan(opts, home, probe) {
     }
   }
 
+  if (!liveCatalog && !rec) die(`找不到父会话投影记录 ${projPath(home, parentId)}`)
   const entries = liveCatalog
     ? liveCatalog.items.map(item => ({ ...item, childId: item.id, childCreatedAt: item.createdAt }))
     : listCatalogEntries(row?.val)
@@ -197,17 +204,29 @@ async function buildPlan(opts, home, probe) {
   const onlySet = opts.only ? new Set(opts.only) : null
   const blockedActive = []
   const entryMeta = new Map()
+  const shared = hasSharedStorage(home)
 
   for (const e of entries) {
     const childId = e.childId
     if (!isSubagentDirName(childId)) continue
     if (onlySet && !onlySet.has(childId)) continue
+    // A bulk age filter must not silently hide valid external or shared-store
+    // entries. The user can still select an exact UUID for catalog-only trash.
+    if (e.protected && !e.running && !e.agentLive && !e.sessionLive) {
+      if (onlySet) die(`子代理存储状态未确认，已停止清理: ${childId}`)
+      continue
+    }
+    if (isCatalogOnlyMode(e.mode) && e.mode !== 'external') {
+      if (onlySet) die(`子代理类型未确认，已停止清理: ${childId}`)
+      continue
+    }
+    if (!onlySet && (shared || e.catalogOnly || isCatalogOnlyMode(e.mode))) continue
 
     const d = dirById.get(childId)
     let createdAt = typeof e.childCreatedAt === 'number' ? e.childCreatedAt : undefined
     let timeFrom = createdAt === undefined ? null : 'entry.childCreatedAt'
     if (createdAt === undefined && d !== undefined) {
-      const log = path.join(d.dir, 'session.v4.jsonl.zstd')
+      const log = sessionLog(d.dir)
       if (exists(log)) {
         const h = await readSessionHeader(log)
         if (typeof h.createdAt === 'number') {
@@ -261,8 +280,8 @@ async function buildPlan(opts, home, probe) {
     parentId,
     cutoffMs,
     row: liveCatalog?.row ?? row,
-    record: rec.record,
-    recordPath: rec.path,
+    record: rec?.record,
+    recordPath: rec?.path ?? null,
     entriesCount: entries.length,
     targets,
     blockedActive,
@@ -290,7 +309,7 @@ function printPlan(p, opts) {
   } else {
     console.log(`定点模式: --only ${opts.only.join(', ')}`)
   }
-  const ghostCount = p.targets.filter(t => !t.dir).length
+  const ghostCount = p.targets.filter(t => !t.dir && !t.catalogOnly).length
   const totalBytes = p.targets.reduce((a, t) => a + t.places.reduce((x, y) => x + y.size, 0), 0)
   const totalFiles = p.targets.reduce((a, t) => a + t.places.reduce((x, y) => x + y.files, 0), 0)
   console.log(`目标: ${p.targets.length} 个（其中目录已不在的幽灵 ${ghostCount} 个），合计 ${(totalBytes / 1048576).toFixed(2)} MB / ${totalFiles} 个文件`)
@@ -298,7 +317,7 @@ function printPlan(p, opts) {
     console.log(`🛡 整批已阻止，检测到 ${p.blockedActive.length} 个活跃/运行中子代理: ${p.blockedActive.map(b => b.childId).join(', ')}`)
   }
   for (const t of p.targets.slice(0, 40)) {
-    const where = t.places.map(x => x.kind).join('+') || '(无磁盘落点/幽灵)'
+    const where = t.catalogOnly ? '(仅目录记录，不移动会话文件)' : t.places.map(x => x.kind).join('+') || '(无磁盘落点/幽灵)'
     console.log(`  ${fmt(t.createdAt)}  ${String(t.timeFrom).padEnd(20)}  ${(t.label || t.name || '').slice(0, 28).padEnd(30)}  ${t.childId} [${where}]`)
   }
   if (p.targets.length > 40) console.log(`  … 还有 ${p.targets.length - 40} 条`)
@@ -318,6 +337,18 @@ async function applyPlan(p, opts, probe) {
     die(`父会话 subagentCatalog ver=${p.row.ver} ≠ ${CATALOG_STATE_VERSION}，拒绝修改`)
   }
 
+  if (!opts.offline && !opts.trash && probe.status?.managedTrash === true) {
+    const ids = p.targets.filter(t => !t.via).map(t => t.childId)
+    const res = await pluginCall(probe.endpoint, { op: 'delete-to-trash', parent: p.parentId, ids,
+      includeDescendants: opts.descendants, allowLiveChildren: opts.includeActive,
+      expectedIds: p.targets.map(t => t.childId), expectedSeq: p.row.seq })
+    if (!res.ok) die(res.error || '宿主未完成清理')
+    const check = await pluginCall(probe.endpoint, { op: 'list', parent: p.parentId })
+    if (!check.ok || check.items.some(i => ids.includes(i.id))) die('宿主复查未通过，请检查回收站')
+    console.log(`宿主已移除 ${ids.length} 条记录（仅列表 ${res.catalogOnlyCount} 条），已复查。回收站：${res.trashDir}`)
+    return
+  }
+  if (!p.recordPath) die('本地投影文件不可用，请使用新版宿主管理的默认回收站')
   const doc = JSON.parse(fs.readFileSync(p.recordPath, 'utf8'))
   const curRow = opts.offline ? doc?.record?.rows?.[CATALOG_KEY] : p.row
   if (curRow?.ver !== CATALOG_STATE_VERSION) die('父会话投影行缺失或版本不匹配')
@@ -384,9 +415,13 @@ async function applyPlan(p, opts, probe) {
 
 async function restoreFrom(opts, home, probe) {
   const dir = path.resolve(opts.restore)
-  if (!opts.offline && !probe.ok) {
-    const active = isDshActiveRun(home)
-    if (active.active) die(`DSH 进程 (PID ${active.pid}) 正在运行且插件未就绪，请先重启 DSH 让插件加载，或停机后加 --offline 撤回`)
+  if (!opts.offline && !probe.ok) die('宿主未连接；仅在确认 DSH 完全停机后显式使用 --offline 恢复')
+  if (probe.status?.managedTrash && path.dirname(dir) === path.resolve(home, 'tmp')
+      && path.basename(dir).startsWith('subagent-trash-')) {
+    const restored = await pluginCall(probe.endpoint, { op: 'restore-trash', trashName: path.basename(dir) })
+    if (!restored.ok) die(restored.error || '宿主未完成恢复')
+    console.log(`宿主已恢复 ${restored.restoredPlaces} 个文件位置，并回填父会话列表。`)
+    return
   }
   const { manifest: m, restoredPlaces, childRecords, parentRowBackup } = restoreTrashFiles(dir, home)
   console.log(`== 撤回 ${m.items.length} 个子代理（trash: ${dir}）`)
@@ -430,15 +465,29 @@ async function main() {
   }
 
   const home = resolveHome(opts.home)
-  const probe = opts.offline ? { ok: false, reason: 'offline' } : await resolvePluginEndpoint(home, opts.base, opts.route)
+  if (!Number.isSafeInteger(opts.max) || opts.max < 1) die('--max 必须是正整数')
+  if (opts.only && !opts.only.length) die('--only 至少需要一个子代理 id')
+  if (opts.loginStdin && opts.offline) die('--login-stdin 与 --offline 不能同时使用')
+  if (opts.offline && (opts.apply || opts.restore) && isDshActiveRun(home).active) {
+    die('检测到 DSH 仍在运行，已停止离线写入')
+  }
+  const probe = opts.offline ? { ok: false, reason: 'offline' } : await resolvePluginEndpoint(home, opts.base, opts.route, opts.loginStdin)
+  if (opts.loginStdin && !probe.ok) die(probe.reason)
 
   if (opts.list) {
-    const mains = listMainSessions(home)
+    let mains
+    if (probe.ok) {
+      const page = await pluginCall(probe.endpoint, { op: 'list-parents' })
+      if (!page.ok || !Array.isArray(page.parents)) die(page.error || '宿主返回的父会话列表无效')
+      mains = page.parents.filter(m => m.isMain)
+    } else {
+      mains = listMainSessions(home)
+    }
     console.log(`DSH Home: ${home}`)
     console.log(`插件状态: ${probe.ok ? `在线 (${probe.endpoint.origin})` : `未连接 (${probe.reason})`}`)
     console.log(`含子代理的主会话: ${mains.filter(m => m.entries > 0).length} 个`)
     for (const m of mains.filter(x => x.entries > 0)) {
-      console.log(`  ${m.id}  entries=${String(m.entries).padStart(3)}  ver=${m.ver}  seq=${m.seq}  mtime=${fmt(m.mtime)}`)
+      console.log(`  ${m.id}  entries=${String(m.entries).padStart(3)}  ver=${m.ver}  seq=${m.seq}${probe.ok ? '  source=plugin' : `  mtime=${fmt(m.mtime)}`}`)
     }
     return
   }
@@ -471,7 +520,7 @@ async function main() {
   await applyPlan(p, opts, probe)
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (isMain) {
   try {
     await main()

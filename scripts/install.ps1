@@ -5,7 +5,7 @@
   将 dsh-subagent-cleanup 挂载到指定 DSH NEXT profile（默认 desktop）：
   1. 若未指定 -SourceDir：
      - 若脚本位于已解压的插件目录内，则直接使用该目录；
-     - 否则自动从 GitHub Release 下载压缩包并解压到 $DSH_HOME\plugins\dsh-subagent-cleanup。
+     - 否则下载 main 源码（-Tag 可选历史版本），安装到 $DSH_HOME\plugins 下的新目录。
   2. 备份 <profile>\package.json，并幂等写入 dependencies 与 dsh.profile.bundles。
   3. 创建 <profile>\node_modules\dsh-subagent-cleanup 目录联接（Junction）。
   不会自动重启 DSH NEXT，安装完成后请手动重启 DSH NEXT 生效。
@@ -13,7 +13,7 @@
 param(
   [string]$Profile = 'desktop',
   [string]$SourceDir = '',
-  [string]$Tag = 'v0.6.3',
+  [string]$Tag = 'main',
   [switch]$DryRun,
   [switch]$Uninstall
 )
@@ -30,6 +30,9 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
   Die '未找到 node，请先安装 Node.js (>= 24) 并确保在 PATH 中。'
 }
 
+if ((& node -p "Number(process.versions.node.split('.')[0])") -as [int] -lt 24) { Die '需要 Node.js 24 或更高版本' }
+if ($Profile -notmatch '^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$') { Die '无效的 profile 名' }
+
 $DshHome = if ($env:DSH_HOME) { $env:DSH_HOME } elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.dsh' } else { Join-Path $HOME '.dsh' }
 $ProfileDir = Join-Path $DshHome ("profiles\" + $Profile)
 $ProfilePkg = Join-Path $ProfileDir 'package.json'
@@ -41,12 +44,12 @@ if (-not (Test-Path -LiteralPath $ProfilePkg)) {
 }
 
 function Backup-ProfilePkg {
-  $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+  $stamp = (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
   $bak = "$ProfilePkg.bak-$stamp"
   if ($DryRun) {
     Say "[dry-run] 备份 $ProfilePkg -> $bak"
   } else {
-    Copy-Item -LiteralPath $ProfilePkg -Destination $bak -Force
+    Copy-Item -LiteralPath $ProfilePkg -Destination $bak
     Say "已备份 profile package.json -> $bak"
   }
 }
@@ -60,7 +63,7 @@ const pkgName = process.argv[4];
 const targetPosix = process.argv[5];
 
 const raw = fs.readFileSync(pkgPath, 'utf8');
-const pkg = JSON.parse(raw);
+const pkg = JSON.parse(raw.replace(/^\uFEFF/, ''));
 
 if (mode === 'install') {
   pkg.dependencies = pkg.dependencies && typeof pkg.dependencies === 'object' ? pkg.dependencies : {};
@@ -79,37 +82,63 @@ if (mode === 'install') {
   }
 }
 
-fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
+const tmp = pkgPath + '.dshsc-' + process.pid;
+fs.writeFileSync(tmp, JSON.stringify(pkg, null, 2) + '\n', { flag: 'wx' });
+fs.renameSync(tmp, pkgPath);
 '@
   $tmpJs = Join-Path $env:TEMP ("dshsc-patch-" + [guid]::NewGuid().ToString('N') + '.js')
   Set-Content -LiteralPath $tmpJs -Value $js -Encoding UTF8
   try {
     & node $tmpJs $ProfilePkg $Mode $PkgName $TargetPosix
-    if ($LASTEXITCODE -ne 0) { Die "更新 $ProfilePkg 失败（node exit $LASTEXITCODE）" }
+    if ($LASTEXITCODE -ne 0) { throw "更新 $ProfilePkg 失败（node exit $LASTEXITCODE）" }
   } finally {
     Remove-Item -LiteralPath $tmpJs -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Check-Source([string]$Path) {
+  $pkg = Get-Content -LiteralPath (Join-Path $Path 'package.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+  if ($pkg.name -ne $PkgName) { throw "插件名称不符：$Path" }
+  foreach ($file in @('index.js', 'client.js', 'cordis.patch.yml', 'lib\trash-ops.mjs')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Path $file) -PathType Leaf)) { throw "插件缺少 $file" }
+  }
+}
+
+# Only replace a link; never recursively remove an existing package directory.
+$ExistingLink = Get-Item -LiteralPath $LinkPath -Force -ErrorAction SilentlyContinue
+if ($ExistingLink -and ($ExistingLink.LinkType -notin @('Junction', 'SymbolicLink') -or -not $ExistingLink.PSIsContainer)) {
+  Die "目标不是目录链接，请先手动备份并移开：$LinkPath"
+}
+$OldTarget = if ($ExistingLink) { @($ExistingLink.Target)[0] }
+if ($ExistingLink -and -not $OldTarget) { Die "不能确认原链接目标：$LinkPath" }
+
+function Set-PluginLink([string]$Destination) {
+  if ($ExistingLink) { [IO.Directory]::Delete($LinkPath, $false) }
+  $made = $false
+  try {
+    if ($Destination) {
+      New-Item -ItemType Junction -Path $LinkPath -Target $Destination -ErrorAction Stop | Out-Null
+      $made = $true
+      Patch-ProfilePkg 'install' ($Destination -replace '\\', '/')
+    } else {
+      Patch-ProfilePkg 'uninstall' ''
+    }
+  } catch {
+    if ($made) { [IO.Directory]::Delete($LinkPath, $false) }
+    if ($OldTarget) { New-Item -ItemType $ExistingLink.LinkType -Path $LinkPath -Target $OldTarget | Out-Null }
+    throw
   }
 }
 
 if ($Uninstall) {
   Backup-ProfilePkg
   if ($DryRun) {
-    Say "[dry-run] 从 $ProfilePkg 移除 $PkgName"
-    Say "[dry-run] 移除目录联接 $LinkPath"
+    Say "[dry-run] 卸载 $PkgName；仅移除链接和 profile 声明"
   } else {
-    Patch-ProfilePkg 'uninstall' ''
-    if (Test-Path -LiteralPath $LinkPath) {
-      $item = Get-Item -LiteralPath $LinkPath -Force
-      if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        cmd /c rmdir "`"$LinkPath`"" | Out-Null
-      } else {
-        Remove-Item -LiteralPath $LinkPath -Recurse -Force
-      }
-      Say "已移除 $LinkPath"
-    }
-    Say "卸载完成！请手动重启 DSH NEXT 使变更生效（已清理的墓碑与回收站保留在 $DshHome 下）。"
+    Set-PluginLink ''
+    Say '卸载完成。保留源码、墓碑与回收站；请重启 DSH。'
   }
-  exit 0
+  return
 }
 
 # 解析插件源码目录
@@ -117,7 +146,7 @@ $TargetDir = ''
 if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
   $TargetDir = (Resolve-Path -LiteralPath $SourceDir).Path
 } elseif ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\package.json'))) {
-  $localPkg = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\package.json') -Raw | ConvertFrom-Json
+  $localPkg = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\package.json') -Encoding UTF8 -Raw | ConvertFrom-Json
   if ($localPkg.name -eq $PkgName) {
     $TargetDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
   }
@@ -125,13 +154,13 @@ if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
 
 if ([string]::IsNullOrWhiteSpace($TargetDir)) {
   $InstallRoot = Join-Path $DshHome 'plugins'
-  $TargetDir = Join-Path $InstallRoot $PkgName
-  $ZipUrl = if ($Tag -eq 'latest') {
-    "https://github.com/$Repo/releases/latest/download/$PkgName.zip"
-  } else {
-    "https://github.com/$Repo/releases/download/$Tag/$PkgName-$Tag.zip"
+  if ($Tag -eq 'latest') {
+    $Tag = (Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest").tag_name
   }
-
+  if ($Tag -notmatch '^(main|v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$') { Die "无效 Tag: $Tag" }
+  $Ref = if ($Tag -eq 'main') { 'heads/main' } else { "tags/$Tag" }
+  $ZipUrl = "https://codeload.github.com/$Repo/zip/refs/$Ref"
+  $TargetDir = Join-Path $InstallRoot ("$PkgName-$Tag-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
   if ($DryRun) {
     Say "[dry-run] 将从 $ZipUrl 下载并解压到 $TargetDir"
   } else {
@@ -143,49 +172,35 @@ if ([string]::IsNullOrWhiteSpace($TargetDir)) {
       [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
       Invoke-WebRequest -Uri $ZipUrl -OutFile $tmpZip -UseBasicParsing
       Expand-Archive -LiteralPath $tmpZip -DestinationPath $tmpStage -Force
-      $extracted = Join-Path $tmpStage $PkgName
-      if (-not (Test-Path -LiteralPath (Join-Path $extracted 'package.json'))) {
-        $extracted = $tmpStage
-      }
-      if (Test-Path -LiteralPath $TargetDir) {
-        Remove-Item -LiteralPath $TargetDir -Recurse -Force
-      }
-      Copy-Item -LiteralPath $extracted -Destination $TargetDir -Recurse -Force
+      $roots = @(Get-ChildItem -LiteralPath $tmpStage -Directory)
+      if ($roots.Length -ne 1) { throw '下载目录结构异常' }
+      $extracted = $roots[0].FullName
+      Check-Source $extracted
+      if (Test-Path -LiteralPath $TargetDir) { throw "安装目录已存在：$TargetDir" }
+      Copy-Item -LiteralPath $extracted -Destination $TargetDir -Recurse
       Say "已解压插件至 $TargetDir"
     } finally {
       Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
-      Remove-Item -LiteralPath $tmpStage -Recurse -Force -ErrorAction SilentlyContinue
+      $stage = Get-Item -LiteralPath $tmpStage -Force -ErrorAction SilentlyContinue
+      if ($stage -and $stage.Parent.FullName -eq (Get-Item -LiteralPath $env:TEMP).FullName -and
+          $stage.Name -match '^dsh-subagent-cleanup-stage-[0-9a-f]{32}$' -and
+          -not ($stage.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $stage.FullName -Recurse -Force -ErrorAction SilentlyContinue
+      }
     }
   }
 }
 
-if (-not $DryRun -and -not (Test-Path -LiteralPath (Join-Path $TargetDir 'index.js'))) {
-  Die "插件目录无效（未找到 index.js）：$TargetDir"
-}
-
-$TargetPosix = $TargetDir -replace '\\', '/'
+if (-not $DryRun) { Check-Source $TargetDir }
 Backup-ProfilePkg
-
 if ($DryRun) {
-  Say "[dry-run] 写入 $ProfilePkg -> dependencies[$PkgName] = link:$TargetPosix, bundles += $PkgName"
-  Say "[dry-run] 创建 Junction：$LinkPath -> $TargetDir"
-  exit 0
+  Say "[dry-run] 设置 $ProfilePkg 的依赖与 bundles，创建 Junction：$LinkPath -> $TargetDir"
+  return
 }
-
-Patch-ProfilePkg 'install' $TargetPosix
 if (-not (Test-Path -LiteralPath $NodeModulesDir)) {
   New-Item -ItemType Directory -Path $NodeModulesDir -Force | Out-Null
 }
-if (Test-Path -LiteralPath $LinkPath) {
-  $existing = Get-Item -LiteralPath $LinkPath -Force
-  if ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-    cmd /c rmdir "`"$LinkPath`"" | Out-Null
-  } else {
-    Remove-Item -LiteralPath $LinkPath -Recurse -Force
-  }
-}
-cmd /c mklink /J "`"$LinkPath`"" "`"$TargetDir`"" | Out-Null
-if ($LASTEXITCODE -ne 0) { Die "创建 Junction 失败：$LinkPath -> $TargetDir" }
+Set-PluginLink $TargetDir
 
 Say "安装成功！"
 Say "  插件目录：$TargetDir"

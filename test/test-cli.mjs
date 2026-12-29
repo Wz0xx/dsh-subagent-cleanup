@@ -18,7 +18,7 @@ const GRAND_1 = '44444444-4444-4444-8444-444444444444'
 const GHOST_1 = '55555555-5555-4555-8555-555555555555'
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cli-e2e-'))
-const cliDir = path.resolve(new URL('../cli', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
+const cliDir = path.resolve(import.meta.dirname, '../cli')
 
 function writeZstdHeader(file, headerObj) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -152,6 +152,8 @@ try {
     const clean = (...args) => execFileAsync(process.execPath, [
       path.join(cliDir, 'subagent-clean.mjs'), '--home', tmpHome, '--session', PARENT_ID, ...args,
     ])
+    await assert.rejects(clean('--session', 'latest', '--apply', '--only', CHILD_1), /仅作预览/)
+    await assert.rejects(clean('--apply', '--only', ','), /至少需要一个/)
     const deep = '66666666-6666-4666-8666-666666666666'
     const deepDir = path.join(projDir, deep)
     writeZstdHeader(path.join(deepDir, 'session.v4.jsonl.zstd'), { id: deep, parentSession: GRAND_1 })
@@ -218,10 +220,30 @@ try {
     assert.equal(fs.existsSync(srcMove), false)
     assert.equal(fs.readFileSync(path.join(dstMove, 'a.txt'), 'utf8'), 'hello-world')
 
+    // The default online path uses host-side checks and a managed trash batch.
+    assert.match((await clean('--list')).stdout, /source=plugin/)
+    const managed = await clean('--apply', '--only', CHILD_2)
+    assert.match(managed.stdout, /宿主已移除 1 条记录/)
+    assert.equal(fs.existsSync(child2Dir), false)
+    const batches = fs.readdirSync(path.join(tmpHome, 'tmp')).filter(n => n.startsWith('subagent-trash-'))
+    assert.equal(batches.length, 1)
+    assert.equal(countCatalogEntries(cells.get(liveParent).state), 2)
+    const managedRestore = await clean('--restore', path.join(tmpHome, 'tmp', batches[0]))
+    assert.match(managedRestore.stdout, /宿主已恢复/)
+    assert.equal(fs.existsSync(child2Dir), true)
+    assert.equal(countCatalogEntries(cells.get(liveParent).state), 3)
+
+    // A current plugin marker also blocks offline writes without active-run.json.
+    await assert.rejects(clean('--apply', '--offline', '--only', CHILD_1), /仍在运行/)
+    const marker = path.join(tmpHome, 'tmp', 'subagent-cleanup-endpoint.json')
+    fs.writeFileSync(marker, JSON.stringify({ ...JSON.parse(fs.readFileSync(marker)), alive: false }))
     // SC-01/11: offline writes the actual state and merges only this batch.
     const first = path.join(tmpHome, 'tmp', 'offline-first')
     const diskDoc = () => JSON.parse(fs.readFileSync(parentProjFile))
     const initial = diskDoc()
+    const unaffected = listCatalogEntries(initial.record.rows.subagentCatalog.val)
+      .map(e => e.childId).filter(id => id !== CHILD_1)
+    assert.deepEqual([...unaffected].sort(), [CHILD_2, GHOST_1])
     initial.record.rows.subagentCatalog.val.inheritedEventCount = 17
     fs.writeFileSync(parentProjFile, JSON.stringify(initial))
     const result = await clean('--apply', '--offline', '--only', CHILD_1, '--trash', first)
@@ -229,7 +251,7 @@ try {
     const row = diskDoc().record.rows.subagentCatalog
     assert.equal(row.val.inheritedEventCount, 17)
     assert.equal(row.seq, 12345)
-    assert.deepEqual(listCatalogEntries(row.val).map(e => e.childId), [CHILD_2, GHOST_1])
+    assert.deepEqual(listCatalogEntries(row.val).map(e => e.childId), unaffected)
     await clean('--apply', '--offline', '--only', CHILD_2)
     const later = diskDoc()
     later.record.rows.subagentCatalog.seq++

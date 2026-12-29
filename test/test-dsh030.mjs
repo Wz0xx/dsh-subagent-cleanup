@@ -219,7 +219,7 @@ async function callRoute(body) {
 }
 
 apply(ctx, { home })
-assert.equal(PLUGIN_VERSION, '0.6.4')
+assert.equal(PLUGIN_VERSION, JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version)
 assert.equal(manualPromptSectionCalls, 0, 'DSH 0.3.0 must use ToolDefinition.guidance, not manual systemPrompt.section')
 for (const tName of ['subagent_list', 'subagent_cleanup', 'subagent_cleanup_global', 'subagent_purge']) {
   const def = registeredTools.get(tName)

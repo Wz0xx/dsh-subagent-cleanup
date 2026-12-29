@@ -73,7 +73,9 @@ window.__ModuleLoader__.load({
       restoredTag: "已恢复",
       runningTip: "运行中受保护，无法清除",
       liveTip: "活跃会话，默认跳过（可在确认后清理）",
-      ghostTag: "幽灵（目录已不存在）",
+      ghostTag: "幽灵（会话已不存在）",
+      catalogOnlyTag: "仅移除列表记录，保留底层存储",
+      protectedTag: "状态待确认，已保护",
       runningTag: "运行中",
       liveTag: "活跃",
       coldTag: "已结束",
@@ -124,6 +126,8 @@ window.__ModuleLoader__.load({
       runningTip: "Running subagents are protected",
       liveTip: "Live session",
       ghostTag: "Ghost",
+      catalogOnlyTag: "Catalog only; stored data is retained",
+      protectedTag: "Unverified; protected",
       runningTag: "RUNNING",
       liveTag: "Live",
       coldTag: "Idle",
@@ -214,11 +218,18 @@ window.__ModuleLoader__.load({
         },
         body: JSON.stringify(body),
       });
+      if (res.status === 401 || res.status === 403 || res.status === 503) {
+        throw new Error(`DSH 会话授权不可用（HTTP ${res.status}），请在已登录的宿主页面重新打开设置。`);
+      }
       const data = await res.json();
       if (!res.ok || data.ok === false) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
       return data;
+    }
+
+    function isProtected(item) {
+      return Boolean(item.protected || item.running || item.sessionLive || item.agentLive);
     }
 
     function fmtBytes(bytes) {
@@ -293,7 +304,7 @@ window.__ModuleLoader__.load({
         for (const p of data.parents) {
           const ids = [];
           for (const item of p.items) {
-            if (selected[`${p.parent}:${item.id}`]) ids.push(item.id);
+            if (!isProtected(item) && selected[`${p.parent}:${item.id}`]) ids.push(item.id);
           }
           if (ids.length > 0) out[p.parent] = ids;
         }
@@ -314,7 +325,7 @@ window.__ModuleLoader__.load({
         const next = { ...selected };
         for (const p of parents) {
           for (const item of p.items) {
-            if (!item.running && !item.sessionLive) {
+            if (!isProtected(item)) {
               next[`${p.parent}:${item.id}`] = true;
             }
           }
@@ -327,17 +338,19 @@ window.__ModuleLoader__.load({
         setConfirmAction(null);
         try {
           let totalDropped = 0;
+          let catalogOnly = 0;
           let lastTrash = "";
           for (const { parentId, ids } of batches) {
             const res = await apiCall({ op: "delete-to-trash", parent: parentId, ids });
             totalDropped += Array.isArray(res.dropped) ? res.dropped.length : ids.length;
+            catalogOnly += res.catalogOnlyCount ?? 0;
             if (res.trashDir) lastTrash = res.trashDir;
           }
           setSelected({});
           await syncHostUiProjections(batches.map((b) => b.parentId));
           setNotice({
             kind: "ok",
-            text: `已安全清除 ${totalDropped} 个子代理并同步界面列表${lastTrash ? `（可随时在「回收站」Tab 一键恢复：${lastTrash}）` : ""}`,
+            text: `已移除 ${totalDropped} 条列表记录并同步界面${catalogOnly ? `（其中 ${catalogOnly} 条保留底层存储）` : ""}${lastTrash ? `（可随时在「回收站」Tab 一键恢复：${lastTrash}）` : ""}`,
           });
           await loadOverview();
         } catch (err) {
@@ -507,13 +520,13 @@ window.__ModuleLoader__.load({
               ),
               !isCollapsed && p.items.map((item) => {
                 const key = `${p.parent}:${item.id}`;
-                const protectedItem = item.running || item.sessionLive;
+                const protectedItem = isProtected(item);
                 const displayName = item.label || item.name || item.id.slice(0, 12);
                 return h("div", { key: item.id, className: "dshsc-row" },
                   h("input", {
                     type: "checkbox",
                     disabled: protectedItem || busy,
-                    checked: Boolean(selected[key]),
+                    checked: !protectedItem && Boolean(selected[key]),
                     title: item.running ? t("runningTip") : item.sessionLive ? t("liveTip") : "",
                     onChange: () => toggleOne(p.parent, item.id),
                   }),
@@ -523,12 +536,14 @@ window.__ModuleLoader__.load({
                       h("span", null, item.id),
                       h("span", null, fmtTime(item.createdAt)),
                       item.mode && h("span", null, item.mode),
-                      item.dirExists ? h("span", null, fmtBytes(item.sizeBytes)) : null,
+                      item.dirExists && !item.catalogOnly ? h("span", null, fmtBytes(item.sizeBytes)) : null,
                     ),
                   ),
                   item.running && h("span", { className: "dshsc-badge run" }, t("runningTag")),
-                  !item.running && item.sessionLive && h("span", { className: "dshsc-badge live" }, t("liveTag")),
-                  !item.dirExists && h("span", { className: "dshsc-badge ghost" }, t("ghostTag")),
+                  !item.running && protectedItem && h("span", { className: "dshsc-badge live" },
+                    t(item.sessionLive || item.agentLive ? "liveTag" : "protectedTag")),
+                  !protectedItem && item.catalogOnly && h("span", { className: "dshsc-badge" }, t("catalogOnlyTag")),
+                  (item.ghost ?? (!item.dirExists && !item.catalogOnly)) && h("span", { className: "dshsc-badge ghost" }, t("ghostTag")),
                   !protectedItem && h("button", {
                     className: "dshsc-btn",
                     disabled: busy,
@@ -623,6 +638,7 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       rootCtx = ctx;
+      sessionsService = null;
       if (typeof ctx.get === "function") {
         try {
           const existing = ctx.get("sessions");
@@ -634,6 +650,7 @@ window.__ModuleLoader__.load({
           ctx.inject(["sessions"], (scope) => {
             const svc = typeof scope?.get === "function" ? scope.get("sessions") : scope?.sessions;
             if (svc) sessionsService = svc;
+            return () => { if (sessionsService === svc) sessionsService = null; };
           });
         } catch { /* sessions service optional */ }
       }
@@ -646,6 +663,12 @@ window.__ModuleLoader__.load({
         order: 115,
         label: () => boundT("navTitle"),
       }, SubagentOverviewSection));
+      return () => {
+        if (rootCtx === ctx) {
+          rootCtx = null;
+          sessionsService = null;
+        }
+      };
     }
 
     exports.name = name;
