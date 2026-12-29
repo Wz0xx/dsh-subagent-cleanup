@@ -171,7 +171,13 @@ if ([string]::IsNullOrWhiteSpace($TargetDir)) {
       Say "正在下载 $ZipUrl ..."
       [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
       Invoke-WebRequest -Uri $ZipUrl -OutFile $tmpZip -UseBasicParsing
-      Expand-Archive -LiteralPath $tmpZip -DestinationPath $tmpStage -Force
+      # Windows PowerShell 5.1 can resolve an Archive module that expects a
+      # newer .NET overload. This fresh staging path never needs overwrite.
+      if (-not ('System.IO.Compression.ZipFile' -as [type])) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+      }
+      if (Test-Path -LiteralPath $tmpStage) { throw '临时解压路径已存在' }
+      [System.IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $tmpStage)
       $roots = @(Get-ChildItem -LiteralPath $tmpStage -Directory)
       if ($roots.Length -ne 1) { throw '下载目录结构异常' }
       $extracted = $roots[0].FullName

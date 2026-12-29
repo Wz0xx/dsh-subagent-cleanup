@@ -27,6 +27,47 @@ function writeZstdHeader(file, headerObj) {
 }
 
 try {
+  // Reproduce the standalone Windows installer without the network or a real profile.
+  // Use a codeload-shaped archive, not the local-source shortcut.
+  if (process.platform === 'win32') {
+    const root = path.resolve(import.meta.dirname, '..')
+    const dir = path.join(tmpHome, 'installer fixture')
+    const profile = path.join(dir, 'profiles', 'desktop')
+    const source = path.join(dir, 'download', 'dsh-subagent-cleanup-main')
+    const manifest = path.join(profile, 'package.json')
+    const link = path.join(profile, 'node_modules', 'dsh-subagent-cleanup')
+    const original = { dependencies: { keep: '1' }, dsh: { profile: { bundles: ['keep'] } } }
+    fs.mkdirSync(profile, { recursive: true })
+    fs.writeFileSync(manifest, JSON.stringify(original))
+    for (const name of ['package.json', 'index.js', 'client.js', 'cordis.patch.yml', 'lib/trash-ops.mjs']) {
+      fs.mkdirSync(path.dirname(path.join(source, name)), { recursive: true })
+      fs.copyFileSync(path.join(root, name), path.join(source, name))
+    }
+    fs.copyFileSync(path.join(root, 'scripts', 'install.ps1'), path.join(dir, 'standalone.ps1'))
+    const ps = command => execFileAsync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', command,
+    ], { cwd: dir, windowsHide: true, timeout: 45_000, env: { ...process.env, DSH_HOME: dir, TEMP: dir, TMP: dir } })
+    await ps(String.raw`
+      $ErrorActionPreference = 'Stop'
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      function Invoke-WebRequest([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing) {
+        if ($Uri -ne 'https://codeload.github.com/Wz0xx/dsh-subagent-cleanup/zip/refs/heads/main') { throw 'unexpected download URL' }
+        [IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $env:DSH_HOME 'download'), $OutFile)
+      }
+      & .\standalone.ps1
+    `)
+    assert.equal(fs.lstatSync(link).isSymbolicLink(), true)
+    const updated = JSON.parse(fs.readFileSync(manifest))
+    assert.deepEqual(updated.dsh.profile.bundles, ['keep', 'dsh-subagent-cleanup'])
+    const installed = updated.dependencies['dsh-subagent-cleanup'].slice('link:'.length)
+    assert.equal(path.resolve(installed, '..'), path.join(dir, 'plugins'))
+    assert.deepEqual(fs.readFileSync(path.join(installed, 'client.js')), fs.readFileSync(path.join(root, 'client.js')))
+    await ps(String.raw`& .\standalone.ps1 -Uninstall`)
+    assert.deepEqual(JSON.parse(fs.readFileSync(manifest)), original)
+    assert.equal(fs.existsSync(link), false)
+    console.log('Windows standalone ZIP installation / uninstall: ok')
+  }
+
   // Build realistic DSH_HOME tree
   const projDir = path.join(tmpHome, 'sessions', '--proj--')
   const child1Dir = path.join(projDir, CHILD_1)
